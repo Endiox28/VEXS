@@ -1,0 +1,23 @@
+[package]
+name = "mantis-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Real-time wgpu GPU compositor and WGSL rendering pipeline for MantisStudio."
+
+[lints]
+workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+bytemuck.workspace = true
+epaint_default_fonts.workspace = true
+image.workspace = true
+mantis-core.workspace = true
+mantis-platform.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

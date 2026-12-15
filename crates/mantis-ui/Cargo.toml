@@ -1,0 +1,34 @@
+[package]
+name = "mantis-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Native eframe/egui studio interface for MantisStudio."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+futures-util.workspace = true
+global-hotkey.workspace = true
+image.workspace = true
+mantis-audio.workspace = true
+mantis-compositor.workspace = true
+mantis-core.workspace = true
+mantis-encoder.workspace = true
+mantis-platform.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true

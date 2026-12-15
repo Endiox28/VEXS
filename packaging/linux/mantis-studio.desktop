@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MantisStudio
+GenericName=Screen Recorder & Live Streaming Studio
+Comment=Ultra-fast open-source screen recording, GPU compositing, and live streaming studio in Rust
+Exec=mantis-studio
+Icon=mantis-studio
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=obs;stream;record;wayland;pipewire;screencast;rust;
+StartupNotify=true
+StartupWMClass=MantisStudio

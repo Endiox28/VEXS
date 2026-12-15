@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mantis-core",
+    "crates/mantis-platform",
+    "crates/mantis-compositor",
+    "crates/mantis-audio",
+    "crates/mantis-encoder",
+    "crates/mantis-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["MantisStudio Contributors"]
+repository = "https://github.com/mantis-studio/mantis-studio"
+rust-version = "1.95"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+ab_glyph = "0.2.32"
+anyhow = "1.0"
+ashpd = { version = "0.11.1", default-features = false, features = ["async-std"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+dirs = "6.0"
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wayland", "x11", "wgpu"] }
+egui = "0.38.0"
+egui-wgpu = "0.38.0"
+epaint_default_fonts = "0.38.0"
+futures-util = "0.3"
+ffmpeg-next = "9.1.0"
+global-hotkey = "0.11.0"
+gtk = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+mantis-audio = { path = "crates/mantis-audio" }
+mantis-compositor = { path = "crates/mantis-compositor" }
+mantis-core = { path = "crates/mantis-core" }
+mantis-encoder = { path = "crates/mantis-encoder" }
+mantis-platform = { path = "crates/mantis-platform" }
+nnnoiseless = "0.5.2"
+nokhwa = { version = "0.10.11", features = ["input-v4l"] }
+pipewire = { version = "0.10.1", features = ["v0_3_44"] }
+pollster = "0.4"
+rfd = "0.15"
+ringbuf = "0.6.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.30.0"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.22.2"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+wgpu = "30.0"

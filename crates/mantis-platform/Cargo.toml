@@ -1,0 +1,25 @@
+[package]
+name = "mantis-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "OS abstraction layer for video and audio capture (Linux Wayland/X11 Portal+PipeWire and V4L2 webcam)."
+
+[lints]
+workspace = true
+
+[dependencies]
+ringbuf.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
+gtk.workspace = true
+nokhwa.workspace = true
+pipewire.workspace = true
+pollster.workspace = true
+tray-icon.workspace = true
