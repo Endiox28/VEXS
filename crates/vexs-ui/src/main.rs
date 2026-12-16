@@ -32,6 +32,7 @@ fn main() -> Result<()> {
             .with_icon(studio_logo.to_viewport_icon())
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
+        system_font_fallback: false,
         ..Default::default()
     };
 

@@ -28,6 +28,7 @@ vexs-compositor.workspace = true
 vexs-core.workspace = true
 vexs-encoder.workspace = true
 vexs-platform.workspace = true
+pollster.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1380,10 +1380,22 @@ impl Compositor {
         &self.preview_target.view
     }
 
+    /// Returns the underlying off-screen Studio Mode Preview [`wgpu::Texture`].
+    #[must_use]
+    pub const fn preview_texture(&self) -> &wgpu::Texture {
+        &self.preview_target.texture
+    }
+
     /// Returns the Multiview thumbnail texture view for `scene_id`, if rendered.
     #[must_use]
     pub fn multiview_view(&self, scene_id: SceneId) -> Option<&wgpu::TextureView> {
         self.multiview_targets.get(&scene_id).map(|t| &t.view)
+    }
+
+    /// Returns the underlying Multiview thumbnail [`wgpu::Texture`] for `scene_id`, if rendered.
+    #[must_use]
+    pub fn multiview_texture(&self, scene_id: SceneId) -> Option<&wgpu::Texture> {
+        self.multiview_targets.get(&scene_id).map(|t| &t.texture)
     }
 
     /// Returns the pixel dimensions `[width, height]` of Multiview thumbnail textures.

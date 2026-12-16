@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tracing::error;
-use vexs_compositor::{AsyncFrameReadback, Compositor, ReadbackPixelFormat};
+use vexs_compositor::{AsyncFrameReadback, Compositor, ReadbackFrame, ReadbackPixelFormat};
 use vexs_core::{CanvasConfig, Scene, SceneId, SceneItem, SourceId, SourceKind, TransitionConfig};
 use vexs_encoder::{EncodedVideoFormat, EncodedVideoInput, OutputVideoSink};
 use vexs_platform::RingAudioSource;
@@ -122,10 +122,12 @@ pub struct RenderFeedback {
     pub newly_ready_sources: Vec<SourceId>,
     /// First non-fatal render or capture error message since last poll.
     pub error_message: Option<String>,
-    /// Populated whenever the compositor resized its off-screen textures.
-    pub resized_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
-    /// Current Multiview scene texture views when Multiview is open.
-    pub multiview_views: HashMap<SceneId, wgpu::TextureView>,
+    /// Latest RGBA8 Program frame rendered on the isolated compositor GPU device.
+    pub program_preview_frame: Option<ReadbackFrame>,
+    /// Latest RGBA8 Studio Preview frame rendered on the isolated compositor GPU device.
+    pub studio_preview_frame: Option<ReadbackFrame>,
+    /// Latest RGBA8 Multiview thumbnail frames keyed by scene ID.
+    pub multiview_frames: HashMap<SceneId, ReadbackFrame>,
     /// Active WGSL custom shader / luma mask validation errors keyed by path.
     pub shader_errors: HashMap<PathBuf, String>,
 }
@@ -148,6 +150,13 @@ enum RenderCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+struct PreviewRecyclePool {
+    program: Vec<Vec<u8>>,
+    studio: Vec<Vec<u8>>,
+    multiview: HashMap<SceneId, Vec<Vec<u8>>>,
+}
+
 /// Handle to the decoupled background render clock thread (`"vexs-render-clock"`).
 pub struct RenderWorker {
     latest_snapshot: Arc<Mutex<Option<RenderSceneSnapshot>>>,
@@ -155,6 +164,7 @@ pub struct RenderWorker {
     stop_flag: Arc<AtomicBool>,
     telemetry: Arc<AtomicCompositorTelemetry>,
     feedback: Arc<Mutex<RenderFeedbackState>>,
+    preview_recycle_pool: Arc<Mutex<PreviewRecyclePool>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -164,8 +174,9 @@ struct RenderFeedbackState {
     updated_restore_tokens: Vec<(SourceId, String)>,
     newly_ready_sources: Vec<SourceId>,
     error_message: Option<String>,
-    resized_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
-    multiview_views: HashMap<SceneId, wgpu::TextureView>,
+    program_preview_frame: Option<ReadbackFrame>,
+    studio_preview_frame: Option<ReadbackFrame>,
+    multiview_frames: HashMap<SceneId, ReadbackFrame>,
     shader_errors: HashMap<PathBuf, String>,
 }
 
@@ -195,21 +206,25 @@ impl RenderWorker {
             updated_restore_tokens: Vec::new(),
             newly_ready_sources: Vec::new(),
             error_message: None,
-            resized_views: None,
-            multiview_views: HashMap::new(),
+            program_preview_frame: None,
+            studio_preview_frame: None,
+            multiview_frames: HashMap::new(),
             shader_errors: HashMap::new(),
         }));
+        let preview_recycle_pool = Arc::new(Mutex::new(PreviewRecyclePool::default()));
 
         let t_snap = Arc::clone(&latest_snapshot);
         let t_stop = Arc::clone(&stop_flag);
         let t_tel = Arc::clone(&telemetry);
         let t_fb = Arc::clone(&feedback);
+        let t_pool = Arc::clone(&preview_recycle_pool);
 
         let handle = std::thread::Builder::new()
             .name("vexs-render-clock".to_owned())
             .spawn(move || {
                 run_render_clock(
                     device, queue, wake_ctx, compositor, t_snap, cmd_rx, t_stop, t_tel, t_fb,
+                    t_pool,
                 );
             })
             .ok();
@@ -220,6 +235,7 @@ impl RenderWorker {
             stop_flag,
             telemetry,
             feedback,
+            preview_recycle_pool,
             thread: handle,
         }
     }
@@ -299,7 +315,7 @@ impl RenderWorker {
         self.telemetry.snapshot()
     }
 
-    /// Polls cached natural sizes, capture stats, token updates, and resized texture views.
+    /// Polls cached natural sizes, capture stats, token updates, and latest UI preview frames.
     pub fn poll_feedback(&self) -> Option<RenderFeedback> {
         let mut guard = self.feedback.try_lock().ok()?;
         Some(RenderFeedback {
@@ -308,10 +324,48 @@ impl RenderWorker {
             updated_restore_tokens: std::mem::take(&mut guard.updated_restore_tokens),
             newly_ready_sources: std::mem::take(&mut guard.newly_ready_sources),
             error_message: guard.error_message.take(),
-            resized_views: guard.resized_views.take(),
-            multiview_views: guard.multiview_views.clone(),
+            program_preview_frame: guard.program_preview_frame.take(),
+            studio_preview_frame: guard.studio_preview_frame.take(),
+            multiview_frames: std::mem::take(&mut guard.multiview_frames),
             shader_errors: guard.shader_errors.clone(),
         })
+    }
+
+    /// Returns a consumed Program UI preview buffer back to the render thread's staging pool.
+    pub fn recycle_program_buffer(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut pool) = self.preview_recycle_pool.try_lock()
+            && pool.program.len() < 6
+        {
+            pool.program.push(buf);
+        }
+    }
+
+    /// Returns a consumed Studio Preview UI buffer back to the render thread's staging pool.
+    pub fn recycle_studio_buffer(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut pool) = self.preview_recycle_pool.try_lock()
+            && pool.studio.len() < 6
+        {
+            pool.studio.push(buf);
+        }
+    }
+
+    /// Returns a consumed Multiview UI thumbnail buffer back to the render thread's staging pool.
+    pub fn recycle_multiview_buffer(&self, scene_id: SceneId, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut pool) = self.preview_recycle_pool.try_lock() {
+            let entry = pool.multiview.entry(scene_id).or_default();
+            if entry.len() < 4 {
+                entry.push(buf);
+            }
+        }
     }
 
     /// Stops all captures/media and joins the render clock thread cleanly on exit.
@@ -350,10 +404,14 @@ fn run_render_clock(
     stop_flag: Arc<AtomicBool>,
     telemetry: Arc<AtomicCompositorTelemetry>,
     feedback: Arc<Mutex<RenderFeedbackState>>,
+    preview_recycle_pool: Arc<Mutex<PreviewRecyclePool>>,
 ) {
     let mut capture_manager = CaptureManager::new();
     let mut media_manager = MediaManager::default();
     let mut readback = AsyncFrameReadback::new_with_gpu(&device, 3);
+    let mut program_preview_rb = AsyncFrameReadback::new(2);
+    let mut studio_preview_rb = AsyncFrameReadback::new(2);
+    let mut multiview_rbs: HashMap<SceneId, AsyncFrameReadback> = HashMap::new();
     let mut attached_output: Option<AttachedOutput> = None;
 
     let mut active_state = latest_snapshot
@@ -375,6 +433,11 @@ fn run_render_clock(
     let mut fps_win_frames = 0_u32;
     let mut prev_readback_drops = 0_u64;
     let mut last_ui_wake = Instant::now();
+    let mut last_preview_copy = Instant::now() - Duration::from_secs(1);
+    let mut last_mv_copy = Instant::now() - Duration::from_secs(1);
+    let mut preview_seq = 0_u64;
+    let mut snapshot_refresh_frames: u8 = 4;
+    let mut ui_wake_pending: u8 = 4;
     let mut next_deadline = Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -386,6 +449,8 @@ fn run_render_clock(
         {
             // Keep locally acquired portal tokens until UI acknowledges them.
             active_state = new_snap;
+            snapshot_refresh_frames = 4;
+            ui_wake_pending = 4;
             for scene in &mut active_state.scenes {
                 for item in &mut scene.items {
                     if let SourceKind::ScreenCapture { restore_token, .. } = &mut item.kind
@@ -404,6 +469,8 @@ fn run_render_clock(
             match cmd {
                 RenderCommand::TriggerTransition(cfg) => {
                     compositor.trigger_transition(&device, &queue, cfg);
+                    snapshot_refresh_frames = 4;
+                    ui_wake_pending = 4;
                 }
                 RenderCommand::RestartCapture(id) => {
                     capture_manager.restart(id);
@@ -455,7 +522,6 @@ fn run_render_clock(
         }
 
         // 3. Synchronize static resources & ingest fresh capture/media frames to GPU.
-        let prev_output_size = compositor.output_size();
         let mut tick_error: Option<String> = None;
 
         let load_errors =
@@ -561,6 +627,112 @@ fn run_render_clock(
             }
         }
 
+        // 5b. Non-blocking RGBA8 preview bridge from dedicated compositor GPU device -> UI device.
+        if let Ok(mut pool) = preview_recycle_pool.try_lock() {
+            for buf in pool.program.drain(..) {
+                program_preview_rb.recycle(buf);
+            }
+            for buf in pool.studio.drain(..) {
+                studio_preview_rb.recycle(buf);
+            }
+            for (scene_id, bufs) in &mut pool.multiview {
+                if let Some(rb) = multiview_rbs.get_mut(scene_id) {
+                    for buf in bufs.drain(..) {
+                        rb.recycle(buf);
+                    }
+                } else {
+                    bufs.clear();
+                }
+            }
+            pool.multiview.retain(|id, _| {
+                active_state.multiview_open && active_state.scenes.iter().any(|s| s.id == *id)
+            });
+        }
+
+        let mut latest_program_preview: Option<ReadbackFrame> = None;
+        while let Some(frame) = program_preview_rb.try_collect_frame(&device) {
+            if let Some(prev) = latest_program_preview.replace(frame) {
+                program_preview_rb.recycle(prev.data);
+            }
+        }
+
+        let mut latest_studio_preview: Option<ReadbackFrame> = None;
+        while let Some(frame) = studio_preview_rb.try_collect_frame(&device) {
+            if let Some(prev) = latest_studio_preview.replace(frame) {
+                studio_preview_rb.recycle(prev.data);
+            }
+        }
+
+        let mut latest_multiview_frames: HashMap<SceneId, ReadbackFrame> = HashMap::new();
+        if active_state.multiview_open {
+            multiview_rbs.retain(|id, _| active_state.scenes.iter().any(|s| s.id == *id));
+            for (scene_id, rb) in &mut multiview_rbs {
+                while let Some(frame) = rb.try_collect_frame(&device) {
+                    if let Some(prev) = latest_multiview_frames.insert(*scene_id, frame) {
+                        rb.recycle(prev.data);
+                    }
+                }
+            }
+        } else {
+            multiview_rbs.clear();
+        }
+
+        let received_any_frame = cap_tick.received_any_frame || media_frame;
+        let has_watched_text = program_id
+            .and_then(|id| active_state.scenes.iter().find(|s| s.id == id))
+            .is_some_and(|s| compositor.has_watched_text_sources(s));
+        let preview_active_motion = snapshot_refresh_frames > 0
+            || received_any_frame
+            || compositor.is_transitioning()
+            || media_playing
+            || cap_tick.has_live_captures
+            || has_watched_text;
+
+        if preview_active_motion || last_preview_copy.elapsed() >= Duration::from_millis(200) {
+            let [w, h] = compositor.output_size();
+            preview_seq = preview_seq.wrapping_add(1);
+            let _ = program_preview_rb.schedule_copy(
+                &device,
+                &queue,
+                compositor.output_texture(),
+                w,
+                h,
+                preview_seq,
+            );
+            if active_state.preview_scene_id.is_some() {
+                let _ = studio_preview_rb.schedule_copy(
+                    &device,
+                    &queue,
+                    compositor.preview_texture(),
+                    w,
+                    h,
+                    preview_seq,
+                );
+            }
+            snapshot_refresh_frames = snapshot_refresh_frames.saturating_sub(1);
+            last_preview_copy = Instant::now();
+        }
+
+        if active_state.multiview_open
+            && (snapshot_refresh_frames > 0 || last_mv_copy.elapsed() >= Duration::from_millis(33))
+        {
+            let [mw, mh] = compositor.multiview_size();
+            for scene in &active_state.scenes {
+                if let Some(mv_tex) = compositor.multiview_texture(scene.id) {
+                    preview_seq = preview_seq.wrapping_add(1);
+                    let rb = multiview_rbs
+                        .entry(scene.id)
+                        .or_insert_with(|| AsyncFrameReadback::new(2));
+                    let _ = rb.schedule_copy(&device, &queue, mv_tex, mw, mh, preview_seq);
+                }
+            }
+            last_mv_copy = Instant::now();
+        }
+
+        let collected_preview = latest_program_preview.is_some()
+            || latest_studio_preview.is_some()
+            || !latest_multiview_frames.is_empty();
+
         // 6. Measure render/readback timing & update lock-free telemetry atomics.
         let target_interval = Duration::from_secs_f64(
             f64::from(active_state.canvas.fps_den.max(1))
@@ -622,36 +794,62 @@ fn run_render_clock(
             if fb.error_message.is_none() {
                 fb.error_message = tick_error;
             }
-            if compositor.output_size() != prev_output_size {
-                fb.resized_views = Some((
-                    compositor.output_view().clone(),
-                    compositor.preview_view().clone(),
-                ));
+            if let Some(frame) = latest_program_preview.take()
+                && let Some(prev) = fb.program_preview_frame.replace(frame)
+            {
+                program_preview_rb.recycle(prev.data);
+            }
+            if let Some(frame) = latest_studio_preview.take()
+                && let Some(prev) = fb.studio_preview_frame.replace(frame)
+            {
+                studio_preview_rb.recycle(prev.data);
             }
             if active_state.multiview_open {
-                let mut mv = HashMap::new();
-                for s in &active_state.scenes {
-                    if let Some(v) = compositor.multiview_view(s.id) {
-                        mv.insert(s.id, v.clone());
+                for (scene_id, frame) in latest_multiview_frames.drain() {
+                    if let Some(prev) = fb.multiview_frames.insert(scene_id, frame)
+                        && let Some(rb) = multiview_rbs.get_mut(&scene_id)
+                    {
+                        rb.recycle(prev.data);
                     }
                 }
-                fb.multiview_views = mv;
+            } else {
+                for (scene_id, prev) in fb.multiview_frames.drain() {
+                    if let Some(rb) = multiview_rbs.get_mut(&scene_id) {
+                        rb.recycle(prev.data);
+                    }
+                }
             }
             fb.shader_errors = compositor.shader_errors().clone();
+        } else {
+            if let Some(prev) = latest_program_preview {
+                program_preview_rb.recycle(prev.data);
+            }
+            if let Some(prev) = latest_studio_preview {
+                studio_preview_rb.recycle(prev.data);
+            }
+            for (scene_id, prev) in latest_multiview_frames {
+                if let Some(rb) = multiview_rbs.get_mut(&scene_id) {
+                    rb.recycle(prev.data);
+                }
+            }
         }
 
         // Wake eframe UI only as needed; UI delays never stall the compositor clock above.
-        let received_any_frame = cap_tick.received_any_frame || media_frame;
         let periodic_ui_tick = (cap_tick.has_live_captures
             || media_playing
             || encoder_active
             || active_state.has_audio_channels)
             && last_ui_wake.elapsed() >= Duration::from_millis(16);
-        if received_any_frame
-            || compositor.is_transitioning()
-            || active_state.multiview_open
-            || periodic_ui_tick
-        {
+        let preview_wake = collected_preview
+            && (ui_wake_pending > 0
+                || received_any_frame
+                || compositor.is_transitioning()
+                || active_state.multiview_open
+                || has_watched_text);
+        if preview_wake {
+            ui_wake_pending = ui_wake_pending.saturating_sub(1);
+        }
+        if preview_wake || periodic_ui_tick {
             wake_ctx.request_repaint();
             last_ui_wake = Instant::now();
         }

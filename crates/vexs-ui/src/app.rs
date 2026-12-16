@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use tracing::warn;
-use vexs_compositor::Compositor;
+use tracing::{error, warn};
+use vexs_compositor::{Compositor, OUTPUT_TEXTURE_FORMAT, ReadbackFrame};
 use vexs_core::{
     AudioChannelConfig, AudioSourceKind, CommandHistory, MacroAction, MacroId, MacroTrigger,
     SceneId, SceneItem, ScreenCaptureTarget, SourceId, SourceKind, StudioProject, TransitionConfig,
@@ -60,11 +60,16 @@ pub struct VexsApp {
     window_hidden: bool,
     last_autosave: Instant,
     output_session: Option<OutputSession>,
+    canvas_gpu_texture: wgpu::Texture,
+    canvas_texture_size: [u32; 2],
     canvas_texture_id: egui::TextureId,
+    preview_gpu_texture: wgpu::Texture,
+    preview_texture_size: [u32; 2],
     preview_texture_id: egui::TextureId,
     logo_texture: egui::TextureHandle,
     about_open: bool,
     multiview_textures: HashMap<SceneId, egui::TextureId>,
+    multiview_gpu_textures: HashMap<SceneId, (wgpu::Texture, [u32; 2])>,
     studio_mode: bool,
     multiview_open: bool,
     program_scene_id: Option<SceneId>,
@@ -111,6 +116,24 @@ impl VexsApp {
             .as_ref()
             .context("eframe must be initialized with the wgpu backend")?;
 
+        render_state.device.on_uncaptured_error(Arc::new(|err| {
+            error!(error = %err, "wgpu UI device uncaptured error");
+        }));
+
+        let (comp_device, comp_queue) = pollster::block_on(render_state.adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("vexs_compositor_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: render_state.adapter.limits(),
+                ..Default::default()
+            },
+        ))
+        .context("failed to create dedicated wgpu device for compositor")?;
+
+        comp_device.on_uncaptured_error(Arc::new(|err| {
+            error!(error = %err, "wgpu compositor device uncaptured error");
+        }));
+
         let (project, restored_msg) = match StudioProject::load_default_session() {
             Ok(Some(restored)) => (restored, Some(("Session restaurée".to_owned(), false))),
             Ok(None) => (StudioProject::new("VEXS Project"), None),
@@ -120,18 +143,31 @@ impl VexsApp {
             }
         };
 
-        let compositor =
-            Compositor::new(&render_state.device, &render_state.queue, &project.canvas)
-                .context("failed to initialize GPU compositor")?;
+        let compositor = Compositor::new(&comp_device, &comp_queue, &project.canvas)
+            .context("failed to initialize GPU compositor")?;
+
+        let ui_preview_size = [project.canvas.width.max(2), project.canvas.height.max(2)];
+        let (canvas_gpu_texture, canvas_gpu_view) = create_ui_preview_texture(
+            &render_state.device,
+            "ui_program_preview",
+            ui_preview_size[0],
+            ui_preview_size[1],
+        );
+        let (preview_gpu_texture, preview_gpu_view) = create_ui_preview_texture(
+            &render_state.device,
+            "ui_studio_preview",
+            ui_preview_size[0],
+            ui_preview_size[1],
+        );
 
         let canvas_texture_id = render_state.renderer.write().register_native_texture(
             &render_state.device,
-            compositor.output_view(),
+            &canvas_gpu_view,
             wgpu::FilterMode::Linear,
         );
         let preview_texture_id = render_state.renderer.write().register_native_texture(
             &render_state.device,
-            compositor.preview_view(),
+            &preview_gpu_view,
             wgpu::FilterMode::Linear,
         );
 
@@ -166,8 +202,8 @@ impl VexsApp {
             has_audio_channels: !project.audio.channels.is_empty(),
         };
         let render_worker = RenderWorker::start(
-            render_state.device.clone(),
-            render_state.queue.clone(),
+            comp_device,
+            comp_queue,
             cc.egui_ctx.clone(),
             initial_snapshot,
             compositor,
@@ -185,11 +221,16 @@ impl VexsApp {
             window_hidden: false,
             last_autosave: Instant::now(),
             output_session: None,
+            canvas_gpu_texture,
+            canvas_texture_size: ui_preview_size,
             canvas_texture_id,
+            preview_gpu_texture,
+            preview_texture_size: ui_preview_size,
             preview_texture_id,
             logo_texture,
             about_open: false,
             multiview_textures: HashMap::new(),
+            multiview_gpu_textures: HashMap::new(),
             studio_mode: false,
             multiview_open: false,
             program_scene_id: initial_program_scene,
@@ -1481,42 +1522,90 @@ impl VexsApp {
                 self.set_status(err_msg, true);
             }
 
-            if let Some((out_view, prev_view)) = fb.resized_views {
-                let mut renderer = render_state.renderer.write();
-                renderer.update_egui_texture_from_wgpu_texture(
-                    &render_state.device,
-                    &out_view,
-                    wgpu::FilterMode::Linear,
+            if let Some(frame) = fb.program_preview_frame {
+                upload_frame_to_ui_texture(
+                    render_state,
+                    "ui_program_preview",
+                    &mut self.canvas_gpu_texture,
+                    &mut self.canvas_texture_size,
                     self.canvas_texture_id,
+                    &frame,
                 );
-                renderer.update_egui_texture_from_wgpu_texture(
-                    &render_state.device,
-                    &prev_view,
-                    wgpu::FilterMode::Linear,
+                self.render_worker.recycle_program_buffer(frame.data);
+            }
+
+            if let Some(frame) = fb.studio_preview_frame {
+                upload_frame_to_ui_texture(
+                    render_state,
+                    "ui_studio_preview",
+                    &mut self.preview_gpu_texture,
+                    &mut self.preview_texture_size,
                     self.preview_texture_id,
+                    &frame,
                 );
+                self.render_worker.recycle_studio_buffer(frame.data);
             }
 
             if self.multiview_open {
-                let mut renderer = render_state.renderer.write();
                 let active_scene_ids: std::collections::HashSet<SceneId> =
                     self.project.scenes.iter().map(|s| s.id).collect();
-                self.multiview_textures.retain(|id, tex_id| {
-                    if active_scene_ids.contains(id) {
-                        true
-                    } else {
-                        renderer.free_texture(tex_id);
-                        false
-                    }
-                });
-                for (scene_id, view) in fb.multiview_views {
-                    self.multiview_textures.entry(scene_id).or_insert_with(|| {
-                        renderer.register_native_texture(
-                            &render_state.device,
-                            &view,
-                            wgpu::FilterMode::Linear,
-                        )
+                {
+                    let mut renderer = render_state.renderer.write();
+                    self.multiview_textures.retain(|id, tex_id| {
+                        if active_scene_ids.contains(id) {
+                            true
+                        } else {
+                            renderer.free_texture(tex_id);
+                            false
+                        }
                     });
+                }
+                self.multiview_gpu_textures
+                    .retain(|id, _| active_scene_ids.contains(id));
+
+                for (scene_id, frame) in fb.multiview_frames {
+                    if frame.width < 2 || frame.height < 2 {
+                        self.render_worker
+                            .recycle_multiview_buffer(scene_id, frame.data);
+                        continue;
+                    }
+                    let tex_id = match self.multiview_textures.get(&scene_id).copied() {
+                        Some(id) => id,
+                        None => {
+                            let (tex, view) = create_ui_preview_texture(
+                                &render_state.device,
+                                "ui_multiview_preview",
+                                frame.width,
+                                frame.height,
+                            );
+                            let id = render_state.renderer.write().register_native_texture(
+                                &render_state.device,
+                                &view,
+                                wgpu::FilterMode::Linear,
+                            );
+                            self.multiview_textures.insert(scene_id, id);
+                            self.multiview_gpu_textures
+                                .insert(scene_id, (tex, [frame.width, frame.height]));
+                            id
+                        }
+                    };
+                    if let Some((tex, size)) = self.multiview_gpu_textures.get_mut(&scene_id) {
+                        upload_frame_to_ui_texture(
+                            render_state,
+                            "ui_multiview_preview",
+                            tex,
+                            size,
+                            tex_id,
+                            &frame,
+                        );
+                    }
+                    self.render_worker
+                        .recycle_multiview_buffer(scene_id, frame.data);
+                }
+            } else {
+                for (scene_id, frame) in fb.multiview_frames {
+                    self.render_worker
+                        .recycle_multiview_buffer(scene_id, frame.data);
                 }
             }
         }
@@ -2194,4 +2283,83 @@ impl eframe::App for VexsApp {
         }
         self.audio_manager.shutdown();
     }
+}
+
+fn create_ui_preview_texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let w = width.max(2);
+    let h = height.max(2);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OUTPUT_TEXTURE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn upload_frame_to_ui_texture(
+    render_state: &eframe::egui_wgpu::RenderState,
+    label: &str,
+    texture: &mut wgpu::Texture,
+    size: &mut [u32; 2],
+    texture_id: egui::TextureId,
+    frame: &ReadbackFrame,
+) {
+    if frame.width < 2 || frame.height < 2 {
+        return;
+    }
+    let expected_bytes = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(4);
+    if frame.data.len() < expected_bytes {
+        return;
+    }
+    if *size != [frame.width, frame.height] {
+        let (new_tex, new_view) =
+            create_ui_preview_texture(&render_state.device, label, frame.width, frame.height);
+        render_state
+            .renderer
+            .write()
+            .update_egui_texture_from_wgpu_texture(
+                &render_state.device,
+                &new_view,
+                wgpu::FilterMode::Linear,
+                texture_id,
+            );
+        *texture = new_tex;
+        *size = [frame.width, frame.height];
+    }
+    render_state.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &frame.data[..expected_bytes],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(frame.width.saturating_mul(4)),
+            rows_per_image: Some(frame.height),
+        },
+        wgpu::Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
