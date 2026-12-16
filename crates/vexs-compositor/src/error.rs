@@ -48,6 +48,10 @@ pub enum CompositorError {
         actual: usize,
     },
 
+    /// Custom WGSL shader failed validation or compilation.
+    #[error("WGSL shader validation failed: {0}")]
+    ShaderValidation(String),
+
     /// Propagated error from `vexs-core`.
     #[error(transparent)]
     Core(#[from] vexs_core::CoreError),

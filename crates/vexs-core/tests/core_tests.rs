@@ -4,9 +4,11 @@ use std::path::PathBuf;
 
 use vexs_core::{
     AudioChannelConfig, AudioSourceKind, CanvasConfig, CanvasRect, CommandHistory, CoreError,
-    CropRect, EncodingPreset, MAX_HISTORY_LEN, RecordingContainer, ReplayBufferConfig, Result,
-    SceneId, SceneItem, ScreenCaptureTarget, SourceId, SourceKind, StreamProtocol, StudioProject,
-    Transform2D, TransitionKind, UiMode, VideoEncoderPreference,
+    CropRect, EncodingPreset, MAX_HISTORY_LEN, MacroAction, MacroSequence, MacroTrigger,
+    RecordingContainer, ReplayBufferConfig, Result, SceneId, SceneItem, ScreenCaptureTarget,
+    SlideDirection, SourceId, SourceKind, StreamProtocol, StudioProject, Transform2D,
+    TransitionConfig, TransitionEasing, TransitionKind, UiMode, VideoEncoderPreference,
+    VideoFilter,
 };
 
 #[test]
@@ -480,5 +482,77 @@ fn command_history_bounds_undo_redo_and_groups_manage_children() -> Result<()> {
     let child_after = scene.find_item(id1).ok_or(CoreError::SourceNotFound(id1))?;
     assert!(child_after.group_id.is_none());
     assert!(project.validate().is_ok());
+    Ok(())
+}
+
+#[test]
+fn transitions_easing_scene_filters_and_macros_roundtrip() -> Result<()> {
+    let mut project = StudioProject::new("Jalon 10");
+    let s1_id = project.scenes[0].id;
+    let s2_id = project.add_scene("Gaming");
+
+    let bg = SceneItem::new(
+        "BG",
+        SourceKind::Color {
+            rgba: [0.1, 0.2, 0.3, 1.0],
+        },
+    );
+    let bg_id = bg.id;
+    project.scenes[0].add_item(bg);
+    project.scenes[0]
+        .filters
+        .push(VideoFilter::rounded_mask(16.0));
+    project.scenes[0].filters.push(VideoFilter::CustomShader {
+        enabled: true,
+        shader_path: Some("/tmp/vignette.wgsl".into()),
+        intensity: 1.5,
+        angle_deg: 45.0,
+        color: [0.2, 0.8, 0.6, 1.0],
+    });
+
+    project.transition = TransitionConfig {
+        kind: TransitionKind::Wipe {
+            angle_deg: 45.0,
+            softness: 0.12,
+        },
+        duration_ms: 450,
+        easing: TransitionEasing::CubicBezier {
+            x1: 0.25,
+            y1: 0.1,
+            x2: 0.25,
+            y2: 1.0,
+        },
+        intensity: 1.25,
+        angle_deg: 45.0,
+        color: [0.1, 0.9, 0.5, 1.0],
+    };
+
+    assert!((TransitionEasing::Linear.evaluate(0.37) - 0.37).abs() < 1e-5);
+    assert!((TransitionEasing::EaseInOut.evaluate(0.5) - 0.5).abs() < 1e-5);
+    let bz = project.transition.easing.evaluate(0.5);
+    assert!(bz > 0.5 && bz <= 1.25);
+
+    let _ = SlideDirection::ALL;
+    project.macros.push(MacroSequence {
+        id: Default::default(),
+        name: "Intro Burst".to_owned(),
+        enabled: true,
+        trigger: MacroTrigger::OnSceneEnter { scene_id: s1_id },
+        actions: vec![
+            MacroAction::SetSourceVisibility {
+                scene_id: s1_id,
+                source_id: bg_id,
+                visible: false,
+            },
+            MacroAction::DelayMs { duration_ms: 500 },
+            MacroAction::SwitchScene { scene_id: s2_id },
+            MacroAction::TriggerReplaySave,
+        ],
+    });
+
+    let toml_text = project.to_toml_string()?;
+    let decoded = StudioProject::from_toml_str(&toml_text)?;
+    assert_eq!(project, decoded);
+    decoded.validate()?;
     Ok(())
 }

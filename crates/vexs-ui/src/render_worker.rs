@@ -7,6 +7,7 @@
 //! resizing, context menus, or native file dialogs).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -125,6 +126,8 @@ pub struct RenderFeedback {
     pub resized_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
     /// Current Multiview scene texture views when Multiview is open.
     pub multiview_views: HashMap<SceneId, wgpu::TextureView>,
+    /// Active WGSL custom shader / luma mask validation errors keyed by path.
+    pub shader_errors: HashMap<PathBuf, String>,
 }
 
 enum RenderCommand {
@@ -163,6 +166,7 @@ struct RenderFeedbackState {
     error_message: Option<String>,
     resized_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
     multiview_views: HashMap<SceneId, wgpu::TextureView>,
+    shader_errors: HashMap<PathBuf, String>,
 }
 
 impl RenderWorker {
@@ -193,6 +197,7 @@ impl RenderWorker {
             error_message: None,
             resized_views: None,
             multiview_views: HashMap::new(),
+            shader_errors: HashMap::new(),
         }));
 
         let t_snap = Arc::clone(&latest_snapshot);
@@ -305,6 +310,7 @@ impl RenderWorker {
             error_message: guard.error_message.take(),
             resized_views: guard.resized_views.take(),
             multiview_views: guard.multiview_views.clone(),
+            shader_errors: guard.shader_errors.clone(),
         })
     }
 
@@ -631,6 +637,7 @@ fn run_render_clock(
                 }
                 fb.multiview_views = mv;
             }
+            fb.shader_errors = compositor.shader_errors().clone();
         }
 
         // Wake eframe UI only as needed; UI delays never stall the compositor clock above.

@@ -191,6 +191,14 @@ const fn default_border_radius() -> f32 {
     24.0
 }
 
+const fn default_accent_rgba() -> [f32; 4] {
+    [0.2, 0.85, 0.65, 1.0]
+}
+
+const fn default_shadow_rgba_soft() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 0.65]
+}
+
 /// Real-time GPU video filter applied in the compositor fragment shader.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -231,7 +239,7 @@ pub enum VideoFilter {
         #[serde(default = "default_one")]
         gamma: f32,
     },
-    /// Rounded-corner fragment mask (`border_radius` in destination pixels).
+    /// Rounded corners, border stroke, and optional soft drop shadow in destination pixels.
     RoundedMask {
         /// Whether this filter is active.
         #[serde(default = "default_true")]
@@ -239,10 +247,68 @@ pub enum VideoFilter {
         /// Corner radius in pixels (`>= 0.0`).
         #[serde(default = "default_border_radius")]
         border_radius: f32,
+        /// Optional border stroke thickness in pixels (`0.0` disables border).
+        #[serde(default)]
+        border_thickness: f32,
+        /// Border stroke RGBA color.
+        #[serde(default = "default_white_rgba")]
+        border_color: [f32; 4],
+        /// Drop shadow `[offset_x, offset_y]` in pixels (`[0.0, 0.0]` disables shadow).
+        #[serde(default)]
+        shadow_offset: [f32; 2],
+        /// Drop shadow softness/blur radius in pixels.
+        #[serde(default)]
+        shadow_blur: f32,
+        /// Drop shadow RGBA color.
+        #[serde(default = "default_shadow_rgba_soft")]
+        shadow_color: [f32; 4],
+    },
+    /// Custom user-authored `.wgsl` fragment shader filter with hot-reloadable parameters.
+    CustomShader {
+        /// Whether this filter is active.
+        #[serde(default = "default_true")]
+        enabled: bool,
+        /// Path to the external `.wgsl` shader file (`@fragment fn fs_filter(...)`).
+        #[serde(default)]
+        shader_path: Option<PathBuf>,
+        /// Generic intensity multiplier passed to shader uniforms (`[0.0, 4.0]`).
+        #[serde(default = "default_one")]
+        intensity: f32,
+        /// Generic angle parameter in degrees (`[-360.0, 360.0]`).
+        #[serde(default)]
+        angle_deg: f32,
+        /// Accent/tint RGBA parameter passed to shader uniforms.
+        #[serde(default = "default_accent_rgba")]
+        color: [f32; 4],
     },
 }
 
 impl VideoFilter {
+    /// Creates a rounded-corner filter with zero border and shadow.
+    #[must_use]
+    pub const fn rounded_mask(border_radius: f32) -> Self {
+        Self::RoundedMask {
+            enabled: true,
+            border_radius,
+            border_thickness: 0.0,
+            border_color: default_white_rgba(),
+            shadow_offset: [0.0, 0.0],
+            shadow_blur: 0.0,
+            shadow_color: default_shadow_rgba_soft(),
+        }
+    }
+
+    /// Returns `true` when this filter is active in the GPU stack.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        match *self {
+            Self::ChromaKey { enabled, .. }
+            | Self::ColorCorrection { enabled, .. }
+            | Self::RoundedMask { enabled, .. }
+            | Self::CustomShader { enabled, .. } => enabled,
+        }
+    }
+
     /// Validates finite bounds for this filter's parameters.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -292,12 +358,43 @@ impl VideoFilter {
                     ));
                 }
             }
-            Self::RoundedMask { border_radius, .. } => {
-                if !border_radius.is_finite() || *border_radius < 0.0 {
+            Self::RoundedMask {
+                border_radius,
+                border_thickness,
+                border_color,
+                shadow_offset,
+                shadow_blur,
+                shadow_color,
+                ..
+            } => {
+                if !border_radius.is_finite()
+                    || *border_radius < 0.0
+                    || !border_thickness.is_finite()
+                    || *border_thickness < 0.0
+                    || !shadow_blur.is_finite()
+                    || *shadow_blur < 0.0
+                    || !shadow_offset[0].is_finite()
+                    || !shadow_offset[1].is_finite()
+                {
                     return Err(CoreError::InvalidConfig(format!(
-                        "rounded mask border_radius must be >= 0.0, got {border_radius}"
+                        "rounded mask geometry must be finite and >= 0.0, got radius={border_radius}"
                     )));
                 }
+                validate_rgba(*border_color)?;
+                validate_rgba(*shadow_color)?;
+            }
+            Self::CustomShader {
+                intensity,
+                angle_deg,
+                color,
+                ..
+            } => {
+                if !intensity.is_finite() || !angle_deg.is_finite() {
+                    return Err(CoreError::InvalidConfig(
+                        "custom shader intensity and angle_deg must be finite".to_owned(),
+                    ));
+                }
+                validate_rgba(*color)?;
             }
         }
         Ok(())
@@ -309,7 +406,8 @@ impl VideoFilter {
         match self {
             Self::ChromaKey { .. } => "Chroma Key (Fond vert / bleu)",
             Self::ColorCorrection { .. } => "Correction colorimétrique",
-            Self::RoundedMask { .. } => "Masque coins arrondis",
+            Self::RoundedMask { .. } => "Coins arrondis / Bordure / Ombre",
+            Self::CustomShader { .. } => "Shader .wgsl personnalisé",
         }
     }
 }
@@ -457,6 +555,9 @@ pub struct Scene {
     /// Items ordered from backmost (`index 0`) to frontmost (`last`).
     #[serde(default)]
     pub items: Vec<SceneItem>,
+    /// Ordered GPU video filter stack applied across the composited scene.
+    #[serde(default)]
+    pub filters: Vec<VideoFilter>,
 }
 
 impl Scene {
@@ -467,6 +568,7 @@ impl Scene {
             id: SceneId::new(),
             name: name.into(),
             items: Vec::new(),
+            filters: Vec::new(),
         }
     }
 
@@ -593,6 +695,9 @@ impl Scene {
                 "scene {} cannot have an empty name",
                 self.id
             )));
+        }
+        for filter in &self.filters {
+            filter.validate()?;
         }
         let mut seen_ids = HashSet::with_capacity(self.items.len());
         let mut group_ids = HashSet::new();

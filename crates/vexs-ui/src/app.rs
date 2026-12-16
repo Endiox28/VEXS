@@ -10,8 +10,9 @@ use eframe::egui;
 use tracing::warn;
 use vexs_compositor::Compositor;
 use vexs_core::{
-    AudioChannelConfig, AudioSourceKind, CommandHistory, SceneId, SceneItem, ScreenCaptureTarget,
-    SourceId, SourceKind, StudioProject, UiMode,
+    AudioChannelConfig, AudioSourceKind, CommandHistory, MacroAction, MacroId, MacroTrigger,
+    SceneId, SceneItem, ScreenCaptureTarget, SourceId, SourceKind, StudioProject, TransitionConfig,
+    TransitionKind, UiMode, VideoFilter,
 };
 use vexs_encoder::{
     OutputSession, OutputSessionConfig, SessionTelemetry, probe_media_duration_secs,
@@ -35,9 +36,16 @@ use crate::panels::{
     show_trim_modal, show_webcam_picker_modal,
 };
 use crate::render_worker::{RenderSceneSnapshot, RenderWorker, SourceSizeLookup};
+use crate::studio_panels::{MacrosModalState, show_macros_modal};
 use crate::websocket::{
     DEFAULT_WS_BIND_ADDR, StudioWsSnapshot, WsApiServer, WsCommandKind, WsSceneInfo,
 };
+
+struct PendingMacroRun {
+    actions: Vec<MacroAction>,
+    next_idx: usize,
+    resume_at: Instant,
+}
 
 /// Main GUI application managing project state, decoupled GPU render clock, and user interactions.
 pub struct VexsApp {
@@ -76,6 +84,10 @@ pub struct VexsApp {
     audio_picker: AudioPickerState,
     settings_modal: SettingsModalState,
     trim_modal: TrimModalState,
+    macros_modal: MacrosModalState,
+    discovered_shaders: Vec<PathBuf>,
+    shader_errors: HashMap<PathBuf, String>,
+    pending_macros: Vec<PendingMacroRun>,
 }
 
 #[derive(PartialEq)]
@@ -204,6 +216,10 @@ impl VexsApp {
                 ..SettingsModalState::default()
             },
             trim_modal: TrimModalState::default(),
+            macros_modal: MacrosModalState::default(),
+            discovered_shaders: TransitionConfig::discover_custom_transition_shaders(),
+            shader_errors: HashMap::new(),
+            pending_macros: Vec::new(),
         })
         .map(|mut app| {
             let _ = &initial_sizes;
@@ -601,6 +617,22 @@ impl VexsApp {
             return;
         }
 
+        let triggered_macro_id = self.project.macros.iter().find_map(|m| {
+            if !m.enabled {
+                return None;
+            }
+            if let MacroTrigger::ManualHotkey { shortcut } = &m.trigger
+                && shortcut_pressed(ctx, shortcut)
+            {
+                return Some(m.id);
+            }
+            None
+        });
+        if let Some(id) = triggered_macro_id {
+            self.trigger_macro_by_id(id);
+            return;
+        }
+
         let Some(sel_id) = self.selected_item_id else {
             return;
         };
@@ -926,7 +958,8 @@ impl VexsApp {
                 }
             }
             UiAction::SwitchScene(id) => {
-                let changed = self.project.active_scene().map(|s| s.id) != Some(id);
+                let prev_id = self.project.active_scene().map(|s| s.id);
+                let changed = prev_id != Some(id);
                 if let Err(err) = self.project.set_active_scene(id) {
                     self.set_status(format!("Erreur scène : {err}"), true);
                 } else {
@@ -935,8 +968,11 @@ impl VexsApp {
                         if changed {
                             self.push_render_snapshot_if_changed();
                             self.render_worker
-                                .trigger_transition(self.project.transition);
+                                .trigger_transition(self.project.transition.clone());
+                            self.trigger_macros_for_scene_change(prev_id, id);
                         }
+                    } else if changed {
+                        self.trigger_macros_for_scene_change(prev_id, id);
                     }
                     self.selected_item_id = None;
                     self.drag_state = None;
@@ -1103,10 +1139,14 @@ impl VexsApp {
             }
             UiAction::TriggerStudioTransition => {
                 if let Some(preview_id) = self.project.active_scene_id {
+                    let prev_prog = self.program_scene_id;
                     self.program_scene_id = Some(preview_id);
                     self.push_render_snapshot_if_changed();
                     self.render_worker
-                        .trigger_transition(self.project.transition);
+                        .trigger_transition(self.project.transition.clone());
+                    if prev_prog != Some(preview_id) {
+                        self.trigger_macros_for_scene_change(prev_prog, preview_id);
+                    }
                 }
             }
             UiAction::ToggleUiMode => {
@@ -1263,6 +1303,122 @@ impl VexsApp {
             UiAction::OpenAbout => {
                 self.about_open = true;
             }
+            UiAction::OpenMacros => {
+                self.macros_modal.open = true;
+                if self.macros_modal.selected_id.is_none() {
+                    self.macros_modal.selected_id = self.project.macros.first().map(|m| m.id);
+                }
+            }
+            UiAction::RunMacro(id) => {
+                self.trigger_macro_by_id(id);
+            }
+            UiAction::PickLumaMatteMask => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Masque Luma (PNG/JPG/WebP)",
+                        &["png", "jpg", "jpeg", "webp"],
+                    )
+                    .pick_file()
+                {
+                    let before = self.project.clone();
+                    let softness = match self.project.transition.kind {
+                        TransitionKind::LumaMatte { softness, .. } => softness,
+                        _ => 0.08,
+                    };
+                    self.project.transition.kind = TransitionKind::LumaMatte {
+                        mask_path: Some(path),
+                        softness,
+                    };
+                    self.history.record("Choisir masque LumaMatte", before);
+                }
+            }
+            UiAction::ClearLumaMatteMask => {
+                if matches!(
+                    self.project.transition.kind,
+                    TransitionKind::LumaMatte { .. }
+                ) {
+                    let before = self.project.clone();
+                    if let TransitionKind::LumaMatte {
+                        ref mut mask_path, ..
+                    } = self.project.transition.kind
+                    {
+                        *mask_path = None;
+                    }
+                    self.history
+                        .record("Réinitialiser masque LumaMatte", before);
+                }
+            }
+            UiAction::PickTransitionShader => {
+                let start_dir = TransitionConfig::custom_transitions_dir()
+                    .inspect(|d| {
+                        let _ = std::fs::create_dir_all(d);
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_directory(start_dir)
+                    .add_filter("Shader WGSL", &["wgsl"])
+                    .pick_file()
+                {
+                    let before = self.project.clone();
+                    self.project.transition.kind = TransitionKind::CustomShader {
+                        shader_path: Some(path.clone()),
+                    };
+                    self.discovered_shaders =
+                        TransitionConfig::discover_custom_transition_shaders();
+                    self.history
+                        .record("Importer shader transition .wgsl", before);
+                    self.set_status(format!("Shader chargé : {}", path.display()), false);
+                }
+            }
+            UiAction::OpenTransitionsFolder => {
+                if let Some(dir) = TransitionConfig::custom_transitions_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    self.discovered_shaders =
+                        TransitionConfig::discover_custom_transition_shaders();
+                    self.set_status(format!("Dossier transitions : {}", dir.display()), false);
+                }
+            }
+            UiAction::RefreshTransitionShaders => {
+                self.discovered_shaders = TransitionConfig::discover_custom_transition_shaders();
+                self.set_status(
+                    format!(
+                        "{} shader(s) .wgsl détecté(s)",
+                        self.discovered_shaders.len()
+                    ),
+                    false,
+                );
+            }
+            UiAction::PickCustomFilterShader {
+                item_id,
+                filter_idx,
+            } => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Shader WGSL", &["wgsl"])
+                    .pick_file()
+                {
+                    let before = self.project.clone();
+                    if let Some(scene) = self.project.active_scene_mut() {
+                        let target_filters = if let Some(sid) = item_id {
+                            scene.find_item_mut(sid).map(|i| &mut i.filters)
+                        } else {
+                            Some(&mut scene.filters)
+                        };
+                        if let Some(filters) = target_filters
+                            && let Some(VideoFilter::CustomShader { shader_path, .. }) =
+                                filters.get_mut(filter_idx)
+                        {
+                            *shader_path = Some(path.clone());
+                            self.history.record("Charger filtre .wgsl", before);
+                            self.set_status(format!("Filtre .wgsl : {}", path.display()), false);
+                        }
+                    }
+                }
+            }
+            UiAction::TestTransition => {
+                self.push_render_snapshot_if_changed();
+                self.render_worker
+                    .trigger_transition(self.project.transition.clone());
+            }
             UiAction::ApplyReplayHotkey(shortcut) => {
                 let before = self.project.clone();
                 self.project.replay.save_hotkey = shortcut.clone();
@@ -1302,6 +1458,7 @@ impl VexsApp {
         if let Some(fb) = self.render_worker.poll_feedback() {
             self.size_lookup = fb.size_lookup;
             self.capture_snapshot = fb.capture_snapshot;
+            self.shader_errors = fb.shader_errors;
 
             for (source_id, new_token) in fb.updated_restore_tokens {
                 for scene in &mut self.project.scenes {
@@ -1430,6 +1587,208 @@ impl VexsApp {
 
         self.push_render_snapshot_if_changed();
     }
+
+    fn trigger_macros_for_scene_change(&mut self, old_scene: Option<SceneId>, new_scene: SceneId) {
+        if self.pending_macros.len() >= 16 {
+            return;
+        }
+        let mut matched: Vec<Vec<MacroAction>> = Vec::new();
+        for m in &self.project.macros {
+            if !m.enabled || m.actions.is_empty() {
+                continue;
+            }
+            match m.trigger {
+                MacroTrigger::OnSceneLeave { scene_id } if old_scene == Some(scene_id) => {
+                    matched.push(m.actions.clone());
+                }
+                MacroTrigger::OnSceneEnter { scene_id } if scene_id == new_scene => {
+                    matched.push(m.actions.clone());
+                }
+                _ => {}
+            }
+        }
+        let now = Instant::now();
+        for actions in matched {
+            self.pending_macros.push(PendingMacroRun {
+                actions,
+                next_idx: 0,
+                resume_at: now,
+            });
+        }
+    }
+
+    fn trigger_macro_by_id(&mut self, id: MacroId) {
+        if self.pending_macros.len() >= 16 {
+            return;
+        }
+        if let Some(seq) = self.project.macros.iter().find(|m| m.id == id)
+            && !seq.actions.is_empty()
+        {
+            self.pending_macros.push(PendingMacroRun {
+                actions: seq.actions.clone(),
+                next_idx: 0,
+                resume_at: Instant::now(),
+            });
+            self.set_status(format!("Macro exécutée : {}", seq.name), false);
+        }
+    }
+
+    fn step_pending_macros(&mut self, ctx: &egui::Context) {
+        if self.pending_macros.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut runs = std::mem::take(&mut self.pending_macros);
+        let mut earliest_wake: Option<Instant> = None;
+
+        for run in &mut runs {
+            while run.next_idx < run.actions.len() {
+                if Instant::now() < run.resume_at {
+                    earliest_wake =
+                        Some(earliest_wake.map_or(run.resume_at, |cur| cur.min(run.resume_at)));
+                    break;
+                }
+                let act = run.actions[run.next_idx].clone();
+                run.next_idx += 1;
+                match act {
+                    MacroAction::SwitchScene { scene_id } => {
+                        if self.project.set_active_scene(scene_id).is_ok() {
+                            if !self.studio_mode {
+                                self.program_scene_id = Some(scene_id);
+                                self.push_render_snapshot_if_changed();
+                                self.render_worker
+                                    .trigger_transition(self.project.transition.clone());
+                            }
+                            self.selected_item_id = None;
+                        }
+                    }
+                    MacroAction::SetSourceVisibility {
+                        scene_id,
+                        source_id,
+                        visible,
+                    } => {
+                        if let Some(scene) =
+                            self.project.scenes.iter_mut().find(|s| s.id == scene_id)
+                            && let Some(item) = scene.find_item_mut(source_id)
+                        {
+                            item.visible = visible;
+                        }
+                    }
+                    MacroAction::SetFilterParam {
+                        scene_id,
+                        source_id,
+                        filter_index,
+                        enabled,
+                        intensity,
+                    } => {
+                        if let Some(scene) =
+                            self.project.scenes.iter_mut().find(|s| s.id == scene_id)
+                            && let Some(item) = scene.find_item_mut(source_id)
+                            && let Some(filter) = item.filters.get_mut(filter_index)
+                        {
+                            match filter {
+                                VideoFilter::ChromaKey {
+                                    enabled: en,
+                                    similarity,
+                                    ..
+                                } => {
+                                    if let Some(v) = enabled {
+                                        *en = v;
+                                    }
+                                    if let Some(val) = intensity {
+                                        *similarity = val.clamp(0.01, 0.8);
+                                    }
+                                }
+                                VideoFilter::ColorCorrection {
+                                    enabled: en,
+                                    brightness,
+                                    ..
+                                } => {
+                                    if let Some(v) = enabled {
+                                        *en = v;
+                                    }
+                                    if let Some(val) = intensity {
+                                        *brightness = val.clamp(-0.5, 0.5);
+                                    }
+                                }
+                                VideoFilter::RoundedMask {
+                                    enabled: en,
+                                    border_radius,
+                                    ..
+                                } => {
+                                    if let Some(v) = enabled {
+                                        *en = v;
+                                    }
+                                    if let Some(val) = intensity {
+                                        *border_radius = val.max(0.0);
+                                    }
+                                }
+                                VideoFilter::CustomShader {
+                                    enabled: en,
+                                    intensity: eff,
+                                    ..
+                                } => {
+                                    if let Some(v) = enabled {
+                                        *en = v;
+                                    }
+                                    if let Some(val) = intensity {
+                                        *eff = val.clamp(0.0, 4.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MacroAction::TriggerReplaySave => {
+                        self.save_replay_now();
+                    }
+                    MacroAction::DelayMs { duration_ms } => {
+                        let wake = Instant::now() + Duration::from_millis(duration_ms);
+                        run.resume_at = wake;
+                        earliest_wake = Some(earliest_wake.map_or(wake, |cur| cur.min(wake)));
+                        break;
+                    }
+                }
+            }
+        }
+
+        runs.retain(|r| r.next_idx < r.actions.len());
+        self.pending_macros = runs;
+        if let Some(wake) = earliest_wake {
+            ctx.request_repaint_after(wake.saturating_duration_since(now));
+        }
+    }
+}
+
+fn shortcut_pressed(ctx: &egui::Context, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut need_ctrl = false;
+    let mut need_alt = false;
+    let mut need_shift = false;
+    let mut key_token: Option<&str> = None;
+    for part in trimmed.split('+') {
+        let tok = part.trim();
+        if tok.eq_ignore_ascii_case("ctrl") || tok.eq_ignore_ascii_case("control") {
+            need_ctrl = true;
+        } else if tok.eq_ignore_ascii_case("alt") {
+            need_alt = true;
+        } else if tok.eq_ignore_ascii_case("shift") {
+            need_shift = true;
+        } else {
+            key_token = Some(tok);
+        }
+    }
+    let Some(key_name) = key_token.and_then(egui::Key::from_name) else {
+        return false;
+    };
+    ctx.input(|i| {
+        i.modifiers.ctrl == need_ctrl
+            && i.modifiers.alt == need_alt
+            && i.modifiers.shift == need_shift
+            && i.key_pressed(key_name)
+    })
 }
 
 impl eframe::App for VexsApp {
@@ -1437,6 +1796,7 @@ impl eframe::App for VexsApp {
         let ctx = ui.ctx().clone();
         self.handle_dropped_files(&ctx);
         self.handle_keyboard_shortcuts(&ctx);
+        self.step_pending_macros(&ctx);
         if self.hotkeys.poll_replay_triggered(&ctx) {
             self.save_replay_now();
         }
@@ -1482,11 +1842,15 @@ impl eframe::App for VexsApp {
                         .map(|s| (s.id, s.name.clone()));
                     match found {
                         Some((id, name)) => {
+                            let prev_id = self.project.active_scene().map(|s| s.id);
                             let _ = self.project.set_active_scene(id);
                             self.program_scene_id = Some(id);
                             self.push_render_snapshot_if_changed();
                             self.render_worker
-                                .trigger_transition(self.project.transition);
+                                .trigger_transition(self.project.transition.clone());
+                            if prev_id != Some(id) {
+                                self.trigger_macros_for_scene_change(prev_id, id);
+                            }
                             Ok(serde_json::json!({ "scene": name }))
                         }
                         None => Err(format!("Scène introuvable : {query}")),
@@ -1601,6 +1965,8 @@ impl eframe::App for VexsApp {
                     &self.capture_snapshot,
                     &self.audio_manager,
                     &telemetry,
+                    &self.discovered_shaders,
+                    &self.shader_errors,
                     &mut self.selected_item_id,
                     &mut self.new_scene_name,
                     has_last_clip,
@@ -1622,6 +1988,8 @@ impl eframe::App for VexsApp {
                         &mut self.project,
                         &self.size_lookup,
                         &self.capture_snapshot,
+                        &self.shader_errors,
+                        &self.discovered_shaders,
                         self.selected_item_id,
                     )
                 });
@@ -1645,6 +2013,8 @@ impl eframe::App for VexsApp {
                 &ctx,
                 &mut self.project,
                 &mut self.settings_modal,
+                &self.discovered_shaders,
+                &self.shader_errors,
                 self.hotkeys.status(),
                 outputs_active,
             );
@@ -1652,6 +2022,13 @@ impl eframe::App for VexsApp {
                 self.inspector_snapshot = Some(pre_settings_project);
             }
             self.apply_action(settings_action);
+
+            let pre_macros_project = self.project.clone();
+            let macro_action = show_macros_modal(&ctx, &mut self.project, &mut self.macros_modal);
+            if self.project != pre_macros_project && self.inspector_snapshot.is_none() {
+                self.inspector_snapshot = Some(pre_macros_project);
+            }
+            self.apply_action(macro_action);
         }
 
         let trim_action = show_trim_modal(&ctx, &mut self.trim_modal);
@@ -1733,11 +2110,17 @@ impl eframe::App for VexsApp {
                                 studio_transition_clicked = true;
                             }
                             ui.add_space(6.0);
-                            let tr_label = match self.project.transition.kind {
-                                vexs_core::TransitionKind::Cut => "Coupure".to_owned(),
-                                vexs_core::TransitionKind::Crossfade => {
-                                    format!("Fondu {} ms", self.project.transition.duration_ms)
-                                }
+                            let tr_label = if matches!(
+                                self.project.transition.kind,
+                                vexs_core::TransitionKind::Cut
+                            ) {
+                                "Coupure".to_owned()
+                            } else {
+                                format!(
+                                    "{} ({} ms)",
+                                    self.project.transition.kind.display_name(),
+                                    self.project.transition.duration_ms
+                                )
                             };
                             ui.small(tr_label);
                         });

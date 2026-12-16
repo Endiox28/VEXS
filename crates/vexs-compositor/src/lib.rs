@@ -10,7 +10,10 @@ pub mod overlay;
 pub mod readback;
 pub mod texture;
 
-pub use compositor::{Compositor, CrossfadeUniforms, DrawUniforms, TransitionState};
+pub use compositor::{
+    Compositor, CrossfadeUniforms, CustomFilterUniforms, DrawUniforms, TransitionState,
+    TransitionUniforms, wrap_user_filter_wgsl, wrap_user_transition_wgsl,
+};
 pub use error::{CompositorError, Result};
 pub use overlay::{RasterizedOverlay, TextRasterConfig, rasterize_frame_rgba, rasterize_text_rgba};
 pub use readback::{

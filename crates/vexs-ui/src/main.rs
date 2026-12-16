@@ -9,6 +9,7 @@ mod logo;
 mod media_manager;
 mod panels;
 mod render_worker;
+mod studio_panels;
 mod websocket;
 
 use anyhow::Result;

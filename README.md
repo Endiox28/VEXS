@@ -32,13 +32,13 @@ OBS Studio defined desktop broadcasting, but its C/C++ codebase carries legacy c
 
 | Subsystem | Capabilities |
 | :--- | :--- |
-| **GPU Compositor (`wgpu` + WGSL)** | Zero-copy GPU scene graph, multi-pass nested scenes (with cycle detection), GPU Chroma Key (green/blue screen + spill suppression), color grading (brightness, contrast, saturation, gamma), rounded-corner webcam masks, live Crossfade & Cut transitions, real-time **Multiview** thumbnails, and **WGSL Compute `RGBA → NV12 / YUV420P`** conversion on GPU. |
+| **GPU Compositor (`wgpu` + WGSL)** | Zero-copy GPU scene graph, multi-pass nested scenes (with cycle detection), chainable **Source & Scene filter stacks** (GPU Chroma Key + spill suppression, Color Grading, Rounded Corners with Border & Drop Shadow, plus custom `.wgsl` filters), built-in GPU transitions (`Cut`, `Fade`, 4-dir `Slide`, `Wipe`, `ZoomRotate`, `LumaMatte`) with easing (`Linear`, `EaseInOut`, `CubicBezier`), hot-reloadable external `.wgsl` shaders with safe `wgpu` validation, real-time **Multiview** thumbnails, and **WGSL Compute `RGBA → NV12 / YUV420P`** conversion on GPU. |
 | **Native Video Capture** | Wayland & X11 Screen/Window capture via XDG Desktop Portal (`ashpd`) & `pipewire` (`MemFd` / DMA-BUF diagnostics, zero-reallocation `LatestFrameMailbox` buffer pool) + high-FPS V4L2 MJPEG webcam capture (`nokhwa`) with YUYV fallback. |
 | **Lock-Free Real-Time Audio DSP** | PipeWire microphone, desktop monitor, and per-application audio capture pushed over `ringbuf` (zero heap allocations or mutexes in audio paths), `nnnoiseless` neural denoising (RNNoise), Noise Gate, Dynamic Compressor, Soft Limiter, Sidechain Ducking, and atomic Peak/RMS meters. |
 | **Hardware FFmpeg Encoding** | Auto-probed **NVENC** (`h264_nvenc`) & **VA-API** (`h264_vaapi`) with `libx264` fallback + AAC encoding fed from a rotating 3-slot non-blocking `wgpu::Buffer` readback ring (`AsyncFrameReadback`) with encoder buffer recycling. |
 | **Decoupled Render Clock & Telemetry** | Dedicated high-precision `"vexs-render-clock"` thread insulated from `eframe`/`winit` UI events (mouse movement, window resize, menus, dialogs), with live status bar metrics: **Compositor FPS**, **Frame Time (ms)** vs target frame budget (`16.6 ms` @ 60 FPS alert), and **Dropped Frames**. |
 | **Replay Buffer & Live Streaming** | Keyframe-aligned circular RAM Replay Buffer (15 s – 5 min) + concurrent **RTMP / RTMPS** (`flv`) & **SRT** (`mpegts`) live streaming sharing a single encode pass. |
-| **Creator Ergonomics (Anti-OBS)** | Global **Undo / Redo** (`Ctrl+Z` / `Ctrl+Y`, 50 snapshots), **Simple / Advanced** UI mode switch, **Studio Mode** (Preview/Program), collapsible source folders/groups, MKV/MP4 chapter markers (`Ctrl+M`), instant **Lossless Trim** (*remux* with Start/End sliders), magnetic canvas guides, `Alt`-drag crop handles, auto-saved `~/.config/vexs/session.toml`, system tray (`tray-icon`), and local WebSocket control API (`127.0.0.1:4455`). |
+| **Creator Ergonomics & Macros** | Progressive **"Easy to play, hard to master"** UI (**Simple** quick sliders & transitions vs **Advanced** Studio Mode, filter stacks, shaders, and settings), **Scene Macros & Automations** (`OnSceneEnter`, `OnSceneLeave`, keyboard shortcuts, non-blocking timed sequences), global **Undo / Redo** (`Ctrl+Z` / `Ctrl+Y`, 50 snapshots), collapsible source folders, MKV/MP4 chapter markers (`Ctrl+M`), instant **Lossless Trim**, magnetic canvas guides, `Alt`-drag crop handles, `~/.config/vexs/session.toml` autosave, system tray (`tray-icon`), and local WebSocket API (`127.0.0.1:4455`). |
 
 ---
 
@@ -124,6 +124,28 @@ VEXS/
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for threading guarantees and data flow diagrams.
+
+---
+
+## Custom WGSL Shaders (Transitions & Filters)
+
+Advanced creators can drop custom `.wgsl` transition shaders into `~/.config/vexs/transitions/` (hot-reloaded automatically on save; invalid shaders never panic and fall back safely to `Fade` while displaying diagnostics inline).
+
+VEXS automatically provides the vertex shader (`vs_fullscreen`), `VertexOutput` (`uv: vec2<f32>`), textures (`tex_outgoing`, `tex_incoming`, `blend_sampler`, `tex_luma_mask`), and `params: TransitionUniforms` (`progress`, `intensity`, `angle_rad`, `softness`, `time_sec`, `color`). Save this example as `~/.config/vexs/transitions/diagonal_glow.wgsl`:
+
+```wgsl
+@fragment
+fn fs_transition(in: VertexOutput) -> @location(0) vec4<f32> {
+    let a = textureSample(tex_outgoing, blend_sampler, in.uv);
+    let b = textureSample(tex_incoming, blend_sampler, in.uv);
+    let edge = dot(in.uv - vec2<f32>(0.5), vec2<f32>(cos(params.angle_rad), sin(params.angle_rad))) + 0.5;
+    let wave = smoothstep(params.progress - 0.12, params.progress + 0.12, edge);
+    let glow = exp(-abs(edge - params.progress) * 28.0) * params.intensity;
+    return mix(b, a, wave) + params.color * glow;
+}
+```
+
+Custom **Source / Scene filter shaders** expose `src_tex`, `src_sampler`, and `params: CustomFilterUniforms` (`intensity`, `angle_rad`, `time_sec`, `color`) with entry point `@fragment fn fs_filter(in: VertexOutput) -> @location(0) vec4<f32>`.
 
 ---
 

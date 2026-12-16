@@ -17,6 +17,12 @@ struct DrawUniforms {
     chroma_extra: vec4<f32>,
     // [brightness, contrast, saturation, gamma].
     color_corr: vec4<f32>,
+    // [border_thickness_px, border_r, border_g, border_b].
+    border_params: vec4<f32>,
+    // [border_a, shadow_offset_x, shadow_offset_y, shadow_blur_px].
+    border_extra: vec4<f32>,
+    // [shadow_r, shadow_g, shadow_b, shadow_a].
+    shadow_color: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -109,14 +115,51 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         rgb = clamp(mix(vec3<f32>(luma_cc), rgb, uniforms.color_corr.z), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    // 3. Anti-aliased Rounded Mask SDF in destination pixels.
-    if uniforms.filter_flags.z > 0.5 {
+    // 3. Anti-aliased Rounded Mask SDF + Border + Drop Shadow in destination pixels.
+    let border_t = max(uniforms.border_params.x, 0.0);
+    let shadow_a = clamp(uniforms.shadow_color.a, 0.0, 1.0);
+    if uniforms.filter_flags.z > 0.5 || border_t > 0.5 || shadow_a > 0.001 {
         let half_size = max(uniforms.dest_rect.zw * 0.5, vec2<f32>(1.0, 1.0));
-        let radius = min(uniforms.filter_flags.z, min(half_size.x, half_size.y));
-        let p = (in.local_uv - vec2<f32>(0.5, 0.5)) * uniforms.dest_rect.zw;
-        let q = abs(p) - (half_size - vec2<f32>(radius, radius));
+        let shadow_off = uniforms.border_extra.yz;
+        let shadow_blur = max(uniforms.border_extra.w, 0.0);
+        let pad = select(
+            0.0,
+            min(max(abs(shadow_off.x), abs(shadow_off.y)) + shadow_blur, min(half_size.x, half_size.y) * 0.25),
+            shadow_a > 0.001,
+        );
+        let box_half = max(half_size - vec2<f32>(pad, pad), vec2<f32>(1.0, 1.0));
+        let radius = min(max(uniforms.filter_flags.z, 0.0), min(box_half.x, box_half.y));
+        let center_shift = select(vec2<f32>(0.0, 0.0), -shadow_off * 0.5, shadow_a > 0.001);
+        let p = (in.local_uv - vec2<f32>(0.5, 0.5)) * uniforms.dest_rect.zw - center_shift;
+
+        let q = abs(p) - (box_half - vec2<f32>(radius, radius));
         let sdf = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-        alpha = alpha * clamp(0.5 - sdf, 0.0, 1.0);
+        let shape_cov = clamp(0.5 - sdf, 0.0, 1.0);
+
+        var fg_rgb = rgb;
+        var fg_alpha = alpha * shape_cov;
+
+        if border_t > 0.5 {
+            let border_cov = shape_cov * smoothstep(-border_t - 0.5, -border_t + 0.5, sdf) * uniforms.border_extra.x;
+            fg_rgb = mix(fg_rgb, uniforms.border_params.yzw, border_cov);
+            fg_alpha = max(fg_alpha, border_cov);
+        }
+
+        if shadow_a > 0.001 {
+            let p_sh = p - shadow_off;
+            let q_sh = abs(p_sh) - (box_half - vec2<f32>(radius, radius));
+            let sdf_sh = length(max(q_sh, vec2<f32>(0.0, 0.0))) + min(max(q_sh.x, q_sh.y), 0.0) - radius;
+            let blur = max(shadow_blur, 1.0);
+            let sh_cov = (1.0 - smoothstep(-blur * 0.25, blur, sdf_sh)) * shadow_a;
+            let out_a = fg_alpha + sh_cov * (1.0 - fg_alpha);
+            if out_a > 0.0001 {
+                rgb = (fg_rgb * fg_alpha + uniforms.shadow_color.rgb * sh_cov * (1.0 - fg_alpha)) / out_a;
+            }
+            alpha = out_a;
+        } else {
+            rgb = fg_rgb;
+            alpha = fg_alpha;
+        }
     }
 
     return vec4<f32>(rgb, alpha) * uniforms.tint_color;

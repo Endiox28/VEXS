@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::id::{AudioChannelId, SceneId, SourceId};
+use crate::macros::MacroSequence;
 use crate::scene::{Scene, SourceKind};
 
 /// Current configuration schema version.
@@ -73,33 +74,270 @@ impl CanvasConfig {
     }
 }
 
-/// Supported scene transition types.
+/// Easing curve applied to scene transition progress `t ∈ [0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TransitionEasing {
+    /// Constant velocity `t`.
+    Linear,
+    /// Smooth ease-in-out (`t² (3 - 2t)`).
+    #[default]
+    EaseInOut,
+    /// Custom CSS-style cubic Bézier curve `(x1, y1, x2, y2)` with `x1, x2 ∈ [0.0, 1.0]`.
+    CubicBezier {
+        /// First control point X.
+        x1: f32,
+        /// First control point Y.
+        y1: f32,
+        /// Second control point X.
+        x2: f32,
+        /// Second control point Y.
+        y2: f32,
+    },
+}
+
+impl TransitionEasing {
+    /// Evaluates the eased progression value in `[0.0, 1.0]` for normalized `t ∈ [0.0, 1.0]`.
+    #[must_use]
+    pub fn evaluate(&self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match *self {
+            Self::Linear => t,
+            Self::EaseInOut => t * t * (3.0 - 2.0 * t),
+            Self::CubicBezier { x1, y1, x2, y2 } => {
+                let x1 = x1.clamp(0.0, 1.0);
+                let x2 = x2.clamp(0.0, 1.0);
+                // Binary search for curve parameter u where cubic_x(u) ≈ t, then evaluate cubic_y(u).
+                let mut lo = 0.0_f32;
+                let mut hi = 1.0_f32;
+                for _ in 0..16 {
+                    let mid = 0.5 * (lo + hi);
+                    let x = cubic_bezier_1d(mid, x1, x2);
+                    if x < t {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let u = 0.5 * (lo + hi);
+                cubic_bezier_1d(u, y1, y2).clamp(0.0, 1.25)
+            }
+        }
+    }
+
+    /// Concise French label for UI display.
+    #[must_use]
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Linear => "Linéaire",
+            Self::EaseInOut => "EaseInOut",
+            Self::CubicBezier { .. } => "CubicBezier",
+        }
+    }
+}
+
+fn cubic_bezier_1d(u: f32, p1: f32, p2: f32) -> f32 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+/// Direction for [`TransitionKind::Slide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SlideDirection {
+    /// Incoming scene slides in from right toward left.
+    #[default]
+    Left,
+    /// Incoming scene slides in from left toward right.
+    Right,
+    /// Incoming scene slides in from bottom upward.
+    Up,
+    /// Incoming scene slides in from top downward.
+    Down,
+}
+
+impl SlideDirection {
+    /// All four cardinal slide directions.
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
+
+    /// French display name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Left => "Gauche",
+            Self::Right => "Droite",
+            Self::Up => "Haut",
+            Self::Down => "Bas",
+        }
+    }
+}
+
+/// Supported scene transition types (built-in presets + hot-reloadable `.wgsl`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum TransitionKind {
     /// Immediate cut with zero duration.
     Cut,
-    /// Smooth alpha crossfade between outgoing and incoming scenes.
+    /// Smooth alpha crossfade (`Fade`) between outgoing and incoming scenes.
     #[default]
     Crossfade,
+    /// Smooth 4-direction slide revealing the incoming scene.
+    Slide {
+        /// Slide motion direction.
+        #[serde(default)]
+        direction: SlideDirection,
+    },
+    /// Directional wipe with adjustable angle and soft edge feathering.
+    Wipe {
+        /// Wipe direction angle in degrees (`0.0..=360.0`).
+        #[serde(default)]
+        angle_deg: f32,
+        /// Edge feathering width in normalized UV (`0.005..=0.5`).
+        #[serde(default = "default_wipe_softness")]
+        softness: f32,
+    },
+    /// Dynamic zoom + slight rotation swirl transition.
+    ZoomRotate,
+    /// Black-and-white luminance matte mask transition (`mask_path` optional).
+    LumaMatte {
+        /// Optional grayscale PNG/JPEG mask path (`None` falls back to built-in radial gradient).
+        #[serde(default)]
+        mask_path: Option<PathBuf>,
+        /// Edge feathering softness (`0.005..=0.5`).
+        #[serde(default = "default_wipe_softness")]
+        softness: f32,
+    },
+    /// User-supplied external `.wgsl` fragment shader loaded from `~/.config/vexs/transitions/`.
+    CustomShader {
+        /// Path to the `.wgsl` transition shader file.
+        #[serde(default)]
+        shader_path: Option<PathBuf>,
+    },
+}
+
+impl TransitionKind {
+    /// Human-readable French name for UI selection.
+    #[must_use]
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Cut => "Cut (Coupure)",
+            Self::Crossfade => "Fade (Fondu)",
+            Self::Slide { .. } => "Slide (Glissement)",
+            Self::Wipe { .. } => "Wipe (Volet)",
+            Self::ZoomRotate => "ZoomRotate",
+            Self::LumaMatte { .. } => "LumaMatte",
+            Self::CustomShader { .. } => "Shader .wgsl",
+        }
+    }
+}
+
+const fn default_wipe_softness() -> f32 {
+    0.08
+}
+
+const fn default_transition_intensity() -> f32 {
+    1.0
+}
+
+const fn default_transition_color() -> [f32; 4] {
+    [0.2, 0.85, 0.65, 1.0]
+}
+
+const fn default_transition_duration() -> u32 {
+    350
 }
 
 /// Active transition configuration used when switching scenes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransitionConfig {
     /// Transition effect kind.
     pub kind: TransitionKind,
     /// Transition duration in milliseconds (ignored for [`TransitionKind::Cut`]).
+    #[serde(default = "default_transition_duration")]
     pub duration_ms: u32,
+    /// Progression easing curve (`Linear`, `EaseInOut`, or `CubicBezier`).
+    pub easing: TransitionEasing,
+    /// Custom/shader intensity parameter (`0.0..=4.0`).
+    #[serde(default = "default_transition_intensity")]
+    pub intensity: f32,
+    /// Custom/shader angle parameter in degrees (`0.0..=360.0`).
+    #[serde(default)]
+    pub angle_deg: f32,
+    /// Custom/shader RGBA tint/accent color.
+    #[serde(default = "default_transition_color")]
+    pub color: [f32; 4],
 }
 
 impl Default for TransitionConfig {
     fn default() -> Self {
         Self {
             kind: TransitionKind::Crossfade,
-            duration_ms: 300,
+            duration_ms: default_transition_duration(),
+            easing: TransitionEasing::EaseInOut,
+            intensity: default_transition_intensity(),
+            angle_deg: 0.0,
+            color: default_transition_color(),
         }
+    }
+}
+
+impl TransitionConfig {
+    /// Validates transition shader parameters and easing curve bounds.
+    pub fn validate(&self) -> Result<()> {
+        if !self.intensity.is_finite() || !self.angle_deg.is_finite() {
+            return Err(CoreError::InvalidConfig(
+                "transition intensity and angle_deg must be finite".to_owned(),
+            ));
+        }
+        for c in self.color {
+            if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "transition color channel must be in [0.0, 1.0], got {c}"
+                )));
+            }
+        }
+        if let TransitionEasing::CubicBezier { x1, y1, x2, y2 } = self.easing
+            && (!x1.is_finite()
+                || !y1.is_finite()
+                || !x2.is_finite()
+                || !y2.is_finite()
+                || !(0.0..=1.0).contains(&x1)
+                || !(0.0..=1.0).contains(&x2))
+        {
+            return Err(CoreError::InvalidConfig(
+                "cubic bezier x1/x2 must be in [0.0, 1.0]".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `~/.config/vexs/transitions` on Linux where custom `.wgsl` transitions live.
+    #[must_use]
+    pub fn custom_transitions_dir() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("vexs").join("transitions"))
+    }
+
+    /// Enumerates sorted `.wgsl` custom transition files in [`Self::custom_transitions_dir`].
+    #[must_use]
+    pub fn discover_custom_transition_shaders() -> Vec<PathBuf> {
+        let Some(dir) = Self::custom_transitions_dir() else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("wgsl"))
+            })
+            .collect();
+        found.sort();
+        found
     }
 }
 
@@ -562,6 +800,9 @@ pub struct StudioProject {
     pub streaming: StreamConfig,
     /// Preferred UI layout complexity (`Simple` or `Advanced`).
     pub ui_mode: UiMode,
+    /// User-defined automation macros triggered by shortcuts or scene changes.
+    #[serde(default)]
+    pub macros: Vec<MacroSequence>,
 }
 
 impl Default for StudioProject {
@@ -580,6 +821,7 @@ impl Default for StudioProject {
             replay: ReplayBufferConfig::default(),
             streaming: StreamConfig::default(),
             ui_mode: UiMode::default(),
+            macros: Vec::new(),
         }
     }
 }
@@ -718,10 +960,14 @@ impl StudioProject {
             ));
         }
         self.canvas.validate()?;
+        self.transition.validate()?;
         self.audio.validate()?;
         self.recording.validate()?;
         self.replay.validate()?;
         self.streaming.validate()?;
+        for mac in &self.macros {
+            mac.validate()?;
+        }
 
         let mut seen_scenes = HashSet::with_capacity(self.scenes.len());
         for scene in &self.scenes {

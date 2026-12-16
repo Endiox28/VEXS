@@ -69,3 +69,8 @@ define_id!(
     /// Unique identifier for an [`crate::AudioChannelConfig`].
     AudioChannelId
 );
+
+define_id!(
+    /// Unique identifier for a [`crate::MacroSequence`].
+    MacroId
+);

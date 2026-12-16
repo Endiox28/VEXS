@@ -1,13 +1,14 @@
 //! Studio UI panels (top bar, source inspector, bottom dock: Scenes, Sources, Audio Mixer, Controls).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui;
 use vexs_audio::{MeterSnapshot, linear_to_db};
 use vexs_core::{
     AudioChannelId, AudioSourceKind, CommandHistory, EncodingPreset, MAX_REPLAY_DURATION_SECS,
-    MIN_REPLAY_DURATION_SECS, RecordingContainer, SceneId, SceneItem, SourceId, SourceKind,
-    StreamProtocol, StudioProject, Transform2D, TransitionKind, UiMode, VideoEncoderPreference,
+    MIN_REPLAY_DURATION_SECS, MacroId, RecordingContainer, SceneId, SceneItem, SourceId,
+    SourceKind, StreamProtocol, StudioProject, Transform2D, UiMode, VideoEncoderPreference,
     VideoFilter,
 };
 use vexs_encoder::SessionTelemetry;
@@ -17,6 +18,9 @@ use crate::audio_manager::AudioManager;
 use crate::capture_manager::CaptureSnapshot;
 use crate::hotkeys::HotkeyStatus;
 use crate::render_worker::{CompositorTelemetry, SourceSizeLookup};
+use crate::studio_panels::{
+    render_advanced_transition_editor, render_filter_stack_editor, render_transition_quick_picker,
+};
 
 /// State for the quick lossless trim modal (`remux` without re-encoding).
 #[derive(Debug, Default)]
@@ -152,6 +156,18 @@ pub enum UiAction {
     },
     OpenSettings,
     OpenAbout,
+    OpenMacros,
+    RunMacro(MacroId),
+    PickLumaMatteMask,
+    ClearLumaMatteMask,
+    PickTransitionShader,
+    OpenTransitionsFolder,
+    RefreshTransitionShaders,
+    PickCustomFilterShader {
+        item_id: Option<SourceId>,
+        filter_idx: usize,
+    },
+    TestTransition,
     ApplyReplayHotkey(String),
     ApplyEncodingPreset(EncodingPreset),
     ChooseRecordingDir,
@@ -309,6 +325,14 @@ pub fn show_top_bar(
             if !is_simple && ui.button("Paramètres").clicked() {
                 action = UiAction::OpenSettings;
             }
+            if !is_simple
+                && ui
+                    .button("⚡ Macros")
+                    .on_hover_text("Automatisations de scènes, raccourcis et séquences d'actions")
+                    .clicked()
+            {
+                action = UiAction::OpenMacros;
+            }
             if ui
                 .button("À propos")
                 .on_hover_text("Version, licence et dépôt VEXS (Video Engine & eXchange Studio)")
@@ -343,14 +367,44 @@ pub fn show_source_inspector(
     project: &mut StudioProject,
     size_lookup: &SourceSizeLookup,
     capture_snapshot: &CaptureSnapshot,
+    shader_errors: &HashMap<PathBuf, String>,
+    discovered_shaders: &[PathBuf],
     selected_item_id: Option<SourceId>,
 ) -> UiAction {
     let mut action = UiAction::None;
     ui.heading("Propriétés");
     ui.separator();
 
+    ui.collapsing("Transition & Shaders (.wgsl)", |ui| {
+        let tr_act = render_advanced_transition_editor(
+            ui,
+            &mut project.transition,
+            discovered_shaders,
+            shader_errors,
+        );
+        if !matches!(tr_act, UiAction::None) {
+            action = tr_act;
+        }
+    });
+    ui.separator();
+
     let Some(sel_id) = selected_item_id else {
         ui.label("Sélectionnez une source sur le canevas ou dans la liste pour modifier sa transformation.");
+        if let Some(scene) = project.active_scene_mut() {
+            ui.add_space(8.0);
+            ui.collapsing("Filtres GPU (Scène active)", |ui| {
+                let act = render_filter_stack_editor(
+                    ui,
+                    &mut scene.filters,
+                    None,
+                    shader_errors,
+                    "scene_filters_empty",
+                );
+                if !matches!(act, UiAction::None) {
+                    action = act;
+                }
+            });
+        }
         return action;
     };
 
@@ -680,106 +734,16 @@ pub fn show_source_inspector(
     });
 
     ui.add_space(6.0);
-    ui.collapsing("Filtres GPU", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("+ Chroma Key").clicked() {
-                item.filters.push(VideoFilter::ChromaKey {
-                    enabled: true,
-                    key_color: [0.0, 0.72, 0.25],
-                    similarity: 0.18,
-                    smoothness: 0.08,
-                    spill_reduction: 0.35,
-                });
-            }
-            if ui.small_button("+ Colorimétrie").clicked() {
-                item.filters.push(VideoFilter::ColorCorrection {
-                    enabled: true,
-                    brightness: 0.0,
-                    contrast: 1.0,
-                    saturation: 1.0,
-                    gamma: 1.0,
-                });
-            }
-            if ui.small_button("+ Coins arrondis").clicked() {
-                item.filters.push(VideoFilter::RoundedMask {
-                    enabled: true,
-                    border_radius: 24.0,
-                });
-            }
-        });
-
-        let mut remove_filter_idx: Option<usize> = None;
-        for (idx, filter) in item.filters.iter_mut().enumerate() {
-            ui.separator();
-            let title = filter.display_name();
-            match filter {
-                VideoFilter::ChromaKey {
-                    enabled,
-                    key_color,
-                    similarity,
-                    smoothness,
-                    spill_reduction,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(enabled, title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
-                                remove_filter_idx = Some(idx);
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Clé RGB");
-                        ui.color_edit_button_rgb(key_color);
-                        if ui.small_button("Vert").clicked() {
-                            *key_color = [0.0, 0.72, 0.25];
-                        }
-                        if ui.small_button("Bleu").clicked() {
-                            *key_color = [0.08, 0.30, 0.85];
-                        }
-                    });
-                    ui.add(egui::Slider::new(similarity, 0.01..=0.80).text("Similarité"));
-                    ui.add(egui::Slider::new(smoothness, 0.001..=0.40).text("Douceur"));
-                    ui.add(egui::Slider::new(spill_reduction, 0.0..=1.0).text("Anti-reflet"));
-                }
-                VideoFilter::ColorCorrection {
-                    enabled,
-                    brightness,
-                    contrast,
-                    saturation,
-                    gamma,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(enabled, title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
-                                remove_filter_idx = Some(idx);
-                            }
-                        });
-                    });
-                    ui.add(egui::Slider::new(brightness, -0.5..=0.5).text("Luminosité"));
-                    ui.add(egui::Slider::new(contrast, 0.2..=2.5).text("Contraste"));
-                    ui.add(egui::Slider::new(saturation, 0.0..=2.5).text("Saturation"));
-                    ui.add(egui::Slider::new(gamma, 0.3..=2.5).text("Gamma"));
-                }
-                VideoFilter::RoundedMask {
-                    enabled,
-                    border_radius,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(enabled, title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
-                                remove_filter_idx = Some(idx);
-                            }
-                        });
-                    });
-                    ui.add(egui::Slider::new(border_radius, 0.0..=240.0).text("Rayon (px)"));
-                }
-            }
-        }
-        if let Some(idx) = remove_filter_idx {
-            item.filters.remove(idx);
+    ui.collapsing("Filtres GPU (Source)", |ui| {
+        let act = render_filter_stack_editor(
+            ui,
+            &mut item.filters,
+            Some(sel_id),
+            shader_errors,
+            "src_filters",
+        );
+        if !matches!(act, UiAction::None) {
+            action = act;
         }
     });
 
@@ -804,6 +768,20 @@ pub fn show_source_inspector(
         }
     });
 
+    ui.add_space(8.0);
+    ui.collapsing("Filtres GPU (Scène entière)", |ui| {
+        let act = render_filter_stack_editor(
+            ui,
+            &mut scene.filters,
+            None,
+            shader_errors,
+            "scene_filters_below",
+        );
+        if !matches!(act, UiAction::None) {
+            action = act;
+        }
+    });
+
     action
 }
 
@@ -815,6 +793,8 @@ pub fn show_bottom_dock(
     capture_snapshot: &CaptureSnapshot,
     audio_manager: &AudioManager,
     telemetry: &SessionTelemetry,
+    discovered_shaders: &[PathBuf],
+    shader_errors: &HashMap<PathBuf, String>,
     selected_item_id: &mut Option<SourceId>,
     new_scene_name: &mut String,
     has_last_clip: bool,
@@ -822,11 +802,11 @@ pub fn show_bottom_dock(
     let mut action = UiAction::None;
 
     if project.ui_mode == UiMode::Simple {
-        ui.columns(3, |cols| {
+        ui.columns(4, |cols| {
             panel_frame(&mut cols[0], "Scènes", |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("simple_scenes_scroll")
-                    .max_height(126.0)
+                    .max_height(88.0)
                     .show(ui, |ui| {
                         let active_id = project.active_scene_id;
                         for scene in &project.scenes {
@@ -841,7 +821,7 @@ pub fn show_bottom_dock(
                     ui.add(
                         egui::TextEdit::singleline(new_scene_name)
                             .hint_text("Nouvelle scène...")
-                            .desired_width(130.0),
+                            .desired_width(110.0),
                     );
                     if ui.button("+").on_hover_text("Ajouter une scène").clicked() {
                         let name = if new_scene_name.trim().is_empty() {
@@ -853,9 +833,127 @@ pub fn show_bottom_dock(
                         action = UiAction::AddScene(name);
                     }
                 });
+                ui.add_space(2.0);
+                render_transition_quick_picker(
+                    ui,
+                    &mut project.transition,
+                    discovered_shaders,
+                    "simple_transition_kind",
+                );
             });
 
-            panel_frame(&mut cols[1], "Mixeur Audio (Simple)", |ui| {
+            panel_frame(&mut cols[1], "Filtres rapides", |ui| {
+                let sel = *selected_item_id;
+                let Some(item) = project
+                    .active_scene_mut()
+                    .and_then(|s| sel.and_then(|id| s.find_item_mut(id)))
+                else {
+                    ui.weak(
+                        "Cliquez une source sur le canevas pour ajuster ses filtres essentiels.",
+                    );
+                    return;
+                };
+                ui.strong(&item.name);
+                ui.add(egui::Slider::new(&mut item.transform.opacity, 0.0..=1.0).text("Opacité"));
+
+                // Essential quick sliders: Rounded corners, Brightness, Green screen toggle.
+                let mut radius = item
+                    .filters
+                    .iter()
+                    .find_map(|f| match f {
+                        VideoFilter::RoundedMask {
+                            enabled: true,
+                            border_radius,
+                            ..
+                        } => Some(*border_radius),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                if ui
+                    .add(egui::Slider::new(&mut radius, 0.0..=120.0).text("Arrondi (px)"))
+                    .changed()
+                {
+                    if let Some(VideoFilter::RoundedMask {
+                        enabled,
+                        border_radius,
+                        ..
+                    }) = item
+                        .filters
+                        .iter_mut()
+                        .find(|f| matches!(f, VideoFilter::RoundedMask { .. }))
+                    {
+                        *enabled = radius > 0.5;
+                        *border_radius = radius;
+                    } else if radius > 0.5 {
+                        item.filters.push(VideoFilter::rounded_mask(radius));
+                    }
+                }
+
+                let mut brightness = item
+                    .filters
+                    .iter()
+                    .find_map(|f| match f {
+                        VideoFilter::ColorCorrection {
+                            enabled: true,
+                            brightness,
+                            ..
+                        } => Some(*brightness),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                if ui
+                    .add(egui::Slider::new(&mut brightness, -0.4..=0.4).text("Luminosité"))
+                    .changed()
+                {
+                    if let Some(VideoFilter::ColorCorrection {
+                        enabled,
+                        brightness: b,
+                        ..
+                    }) = item
+                        .filters
+                        .iter_mut()
+                        .find(|f| matches!(f, VideoFilter::ColorCorrection { .. }))
+                    {
+                        *enabled = true;
+                        *b = brightness;
+                    } else {
+                        item.filters.push(VideoFilter::ColorCorrection {
+                            enabled: true,
+                            brightness,
+                            contrast: 1.0,
+                            saturation: 1.0,
+                            gamma: 1.0,
+                        });
+                    }
+                }
+
+                let mut chroma_on = item
+                    .filters
+                    .iter()
+                    .any(|f| matches!(f, VideoFilter::ChromaKey { enabled: true, .. }));
+                if ui
+                    .checkbox(&mut chroma_on, "Fond vert (Chroma Key)")
+                    .changed()
+                {
+                    if let Some(VideoFilter::ChromaKey { enabled, .. }) = item
+                        .filters
+                        .iter_mut()
+                        .find(|f| matches!(f, VideoFilter::ChromaKey { .. }))
+                    {
+                        *enabled = chroma_on;
+                    } else if chroma_on {
+                        item.filters.push(VideoFilter::ChromaKey {
+                            enabled: true,
+                            key_color: [0.0, 0.72, 0.25],
+                            similarity: 0.18,
+                            smoothness: 0.08,
+                            spill_reduction: 0.35,
+                        });
+                    }
+                }
+            });
+
+            panel_frame(&mut cols[2], "Mixeur Audio (Simple)", |ui| {
                 if project.audio.channels.is_empty() {
                     ui.weak("Aucune piste audio active.");
                 }
@@ -893,7 +991,7 @@ pub fn show_bottom_dock(
                     });
             });
 
-            panel_frame(&mut cols[2], "Contrôles", |ui| {
+            panel_frame(&mut cols[3], "Contrôles", |ui| {
                 let ctrl_act = render_controls_panel(ui, project, telemetry, has_last_clip, true);
                 if !matches!(ctrl_act, UiAction::None) {
                     action = ctrl_act;
@@ -908,7 +1006,7 @@ pub fn show_bottom_dock(
         panel_frame(&mut cols[0], "Scènes", |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("scenes_scroll")
-                .max_height(108.0)
+                .max_height(86.0)
                 .show(ui, |ui| {
                     let active_id = project.active_scene_id;
                     for scene in &project.scenes {
@@ -919,7 +1017,7 @@ pub fn show_bottom_dock(
                     }
                 });
 
-            ui.add_space(4.0);
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(new_scene_name)
@@ -946,33 +1044,20 @@ pub fn show_bottom_dock(
                 }
             });
             ui.add_space(2.0);
+            render_transition_quick_picker(
+                ui,
+                &mut project.transition,
+                discovered_shaders,
+                "scene_transition_kind",
+            );
             ui.horizontal(|ui| {
-                ui.small("Transition :");
-                let tr_lbl = match project.transition.kind {
-                    TransitionKind::Cut => "Coupure",
-                    TransitionKind::Crossfade => "Fondu",
-                };
-                egui::ComboBox::from_id_salt("scene_transition_kind")
-                    .width(74.0)
-                    .selected_text(tr_lbl)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut project.transition.kind,
-                            TransitionKind::Crossfade,
-                            "Fondu",
-                        );
-                        ui.selectable_value(
-                            &mut project.transition.kind,
-                            TransitionKind::Cut,
-                            "Coupure",
-                        );
-                    });
-                if project.transition.kind == TransitionKind::Crossfade {
-                    ui.add(
-                        egui::DragValue::new(&mut project.transition.duration_ms)
-                            .speed(10.0)
-                            .range(50..=2000)
-                            .suffix(" ms"),
+                if ui.small_button("⚡ Macros...").clicked() {
+                    action = UiAction::OpenMacros;
+                }
+                if !shader_errors.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(248, 113, 113),
+                        format!("⚠ {} erreur(s) WGSL", shader_errors.len()),
                     );
                 }
             });
@@ -1927,10 +2012,13 @@ pub fn show_audio_picker_modal(ctx: &egui::Context, picker: &mut AudioPickerStat
 }
 
 /// Settings dialog covering Transitions, Replay Buffer, Streaming (RTMP/RTMPS/SRT), and Recording.
+#[allow(clippy::too_many_arguments)]
 pub fn show_settings_modal(
     ctx: &egui::Context,
     project: &mut StudioProject,
     settings: &mut SettingsModalState,
+    discovered_shaders: &[PathBuf],
+    shader_errors: &HashMap<PathBuf, String>,
     hotkey_status: &HotkeyStatus,
     outputs_active: bool,
 ) -> UiAction {
@@ -1945,222 +2033,246 @@ pub fn show_settings_modal(
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(490.0)
+        .default_width(510.0)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.heading("Presets intelligents");
-            ui.add_enabled_ui(!outputs_active, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for preset in EncodingPreset::ALL {
-                        if ui.button(preset.display_name()).clicked() {
-                            action = UiAction::ApplyEncodingPreset(preset);
+            egui::ScrollArea::vertical()
+                .id_salt("settings_modal_scroll")
+                .max_height(560.0)
+                .show(ui, |ui| {
+                    ui.heading("Transition GPU & Shaders WGSL");
+                    let tr_act = render_advanced_transition_editor(
+                        ui,
+                        &mut project.transition,
+                        discovered_shaders,
+                        shader_errors,
+                    );
+                    if !matches!(tr_act, UiAction::None) {
+                        action = tr_act;
+                    }
+                    ui.separator();
+                    ui.heading("Presets intelligents");
+                    ui.add_enabled_ui(!outputs_active, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for preset in EncodingPreset::ALL {
+                                if ui.button(preset.display_name()).clicked() {
+                                    action = UiAction::ApplyEncodingPreset(preset);
+                                }
+                            }
+                        });
+                    });
+                    ui.small(format!(
+                        "Profil actif : {}×{} @ {}/{} fps • Stream {} kbps • Enreg. {} kbps (.{})",
+                        project.canvas.width,
+                        project.canvas.height,
+                        project.canvas.fps_num,
+                        project.canvas.fps_den,
+                        project.streaming.video_bitrate_kbps,
+                        project.recording.video_bitrate_kbps,
+                        project.recording.container.extension(),
+                    ));
+                    ui.separator();
+                    ui.heading("Streaming en direct (RTMP / RTMPS / SRT)");
+                    ui.add_enabled_ui(!outputs_active, |ui| {
+                        egui::Grid::new("settings_stream_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Protocole");
+                                egui::ComboBox::from_id_salt("settings_stream_proto")
+                                    .selected_text(project.streaming.protocol.display_name())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut project.streaming.protocol,
+                                            StreamProtocol::Rtmp,
+                                            StreamProtocol::Rtmp.display_name(),
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.streaming.protocol,
+                                            StreamProtocol::Rtmps,
+                                            StreamProtocol::Rtmps.display_name(),
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.streaming.protocol,
+                                            StreamProtocol::Srt,
+                                            StreamProtocol::Srt.display_name(),
+                                        );
+                                    });
+                                ui.end_row();
+
+                                ui.label("URL serveur");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut project.streaming.server_url)
+                                        .desired_width(290.0)
+                                        .hint_text("rtmp://live.twitch.tv/app ou srt://host:9000"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Clé de stream");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut project.streaming.stream_key,
+                                        )
+                                        .password(!settings.reveal_stream_key)
+                                        .desired_width(235.0)
+                                        .hint_text("Clé secrète / streamid"),
+                                    );
+                                    let eye = if settings.reveal_stream_key {
+                                        "Masquer"
+                                    } else {
+                                        "Afficher"
+                                    };
+                                    if ui.small_button(eye).clicked() {
+                                        settings.reveal_stream_key = !settings.reveal_stream_key;
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Débit vidéo (kbps)");
+                                ui.add(
+                                    egui::DragValue::new(&mut project.streaming.video_bitrate_kbps)
+                                        .speed(100.0)
+                                        .range(500..=50_000),
+                                );
+                                ui.end_row();
+
+                                ui.label("Débit audio AAC (kbps)");
+                                ui.add(
+                                    egui::DragValue::new(&mut project.streaming.audio_bitrate_kbps)
+                                        .speed(16.0)
+                                        .range(64..=320),
+                                );
+                                ui.end_row();
+                            });
+                    });
+
+                    ui.separator();
+                    ui.heading("Tampon de relecture (Replay Buffer RAM)");
+                    ui.horizontal(|ui| {
+                        ui.label("Fenêtre glissante :");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut project.replay.duration_secs,
+                                MIN_REPLAY_DURATION_SECS..=MAX_REPLAY_DURATION_SECS,
+                            )
+                            .suffix(" s"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Raccourci sauvegarde :");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut settings.hotkey_draft)
+                                .desired_width(140.0),
+                        );
+                        if ui.button("Appliquer").clicked() {
+                            action = UiAction::ApplyReplayHotkey(settings.hotkey_draft.clone());
+                        }
+                    });
+                    match hotkey_status {
+                        HotkeyStatus::GlobalActive(s) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(74, 222, 128),
+                                format!("Raccourci global système actif : {s}"),
+                            );
+                        }
+                        HotkeyStatus::LocalFallback { shortcut, reason } => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(250, 204, 21),
+                                format!("Mode fenêtre ({shortcut}) — {reason}"),
+                            );
                         }
                     }
-                });
-            });
-            ui.small(format!(
-                "Profil actif : {}×{} @ {}/{} fps • Stream {} kbps • Enreg. {} kbps (.{})",
-                project.canvas.width,
-                project.canvas.height,
-                project.canvas.fps_num,
-                project.canvas.fps_den,
-                project.streaming.video_bitrate_kbps,
-                project.recording.video_bitrate_kbps,
-                project.recording.container.extension(),
-            ));
-            ui.separator();
-            ui.heading("Streaming en direct (RTMP / RTMPS / SRT)");
-            ui.add_enabled_ui(!outputs_active, |ui| {
-                egui::Grid::new("settings_stream_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Protocole");
-                        egui::ComboBox::from_id_salt("settings_stream_proto")
-                            .selected_text(project.streaming.protocol.display_name())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut project.streaming.protocol,
-                                    StreamProtocol::Rtmp,
-                                    StreamProtocol::Rtmp.display_name(),
+
+                    ui.separator();
+                    ui.heading("Enregistrement & Encodeur");
+                    ui.add_enabled_ui(!outputs_active, |ui| {
+                        egui::Grid::new("settings_rec_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Dossier de sortie");
+                                ui.horizontal(|ui| {
+                                    ui.small(project.recording.output_dir.display().to_string());
+                                    if ui.small_button("Parcourir...").clicked() {
+                                        action = UiAction::ChooseRecordingDir;
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Conteneur");
+                                egui::ComboBox::from_id_salt("settings_rec_container")
+                                    .selected_text(format!(
+                                        ".{}",
+                                        project.recording.container.extension()
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut project.recording.container,
+                                            RecordingContainer::Mkv,
+                                            ".mkv (recommandé)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.recording.container,
+                                            RecordingContainer::Mp4,
+                                            ".mp4",
+                                        );
+                                    });
+                                ui.end_row();
+
+                                ui.label("Encodeur H.264");
+                                let enc_lbl = match project.recording.encoder_preference {
+                                    VideoEncoderPreference::Auto => "Auto (GPU puis x264)",
+                                    VideoEncoderPreference::Nvenc => "NVIDIA NVENC",
+                                    VideoEncoderPreference::Vaapi => "Linux VA-API",
+                                    VideoEncoderPreference::SoftwareX264 => "Logiciel libx264",
+                                };
+                                egui::ComboBox::from_id_salt("settings_rec_encoder")
+                                    .selected_text(enc_lbl)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut project.recording.encoder_preference,
+                                            VideoEncoderPreference::Auto,
+                                            "Auto (GPU puis x264)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.recording.encoder_preference,
+                                            VideoEncoderPreference::Nvenc,
+                                            "NVIDIA NVENC",
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.recording.encoder_preference,
+                                            VideoEncoderPreference::Vaapi,
+                                            "Linux VA-API",
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.recording.encoder_preference,
+                                            VideoEncoderPreference::SoftwareX264,
+                                            "Logiciel libx264",
+                                        );
+                                    });
+                                ui.end_row();
+
+                                ui.label("Débit enregistrement");
+                                ui.add(
+                                    egui::DragValue::new(&mut project.recording.video_bitrate_kbps)
+                                        .speed(200.0)
+                                        .range(1000..=100_000)
+                                        .suffix(" kbps"),
                                 );
-                                ui.selectable_value(
-                                    &mut project.streaming.protocol,
-                                    StreamProtocol::Rtmps,
-                                    StreamProtocol::Rtmps.display_name(),
-                                );
-                                ui.selectable_value(
-                                    &mut project.streaming.protocol,
-                                    StreamProtocol::Srt,
-                                    StreamProtocol::Srt.display_name(),
-                                );
+                                ui.end_row();
                             });
-                        ui.end_row();
-
-                        ui.label("URL serveur");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut project.streaming.server_url)
-                                .desired_width(290.0)
-                                .hint_text("rtmp://live.twitch.tv/app ou srt://host:9000"),
+                        ui.checkbox(
+                            &mut project.recording.multitrack_audio,
+                            "Enregistrement audio multipiste (mix + pistes séparées)",
                         );
-                        ui.end_row();
-
-                        ui.label("Clé de stream");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut project.streaming.stream_key)
-                                    .password(!settings.reveal_stream_key)
-                                    .desired_width(235.0)
-                                    .hint_text("Clé secrète / streamid"),
-                            );
-                            let eye = if settings.reveal_stream_key {
-                                "Masquer"
-                            } else {
-                                "Afficher"
-                            };
-                            if ui.small_button(eye).clicked() {
-                                settings.reveal_stream_key = !settings.reveal_stream_key;
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Débit vidéo (kbps)");
-                        ui.add(
-                            egui::DragValue::new(&mut project.streaming.video_bitrate_kbps)
-                                .speed(100.0)
-                                .range(500..=50_000),
-                        );
-                        ui.end_row();
-
-                        ui.label("Débit audio AAC (kbps)");
-                        ui.add(
-                            egui::DragValue::new(&mut project.streaming.audio_bitrate_kbps)
-                                .speed(16.0)
-                                .range(64..=320),
-                        );
-                        ui.end_row();
                     });
-            });
-
-            ui.separator();
-            ui.heading("Tampon de relecture (Replay Buffer RAM)");
-            ui.horizontal(|ui| {
-                ui.label("Fenêtre glissante :");
-                ui.add(
-                    egui::Slider::new(
-                        &mut project.replay.duration_secs,
-                        MIN_REPLAY_DURATION_SECS..=MAX_REPLAY_DURATION_SECS,
-                    )
-                    .suffix(" s"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("Raccourci sauvegarde :");
-                ui.add(egui::TextEdit::singleline(&mut settings.hotkey_draft).desired_width(140.0));
-                if ui.button("Appliquer").clicked() {
-                    action = UiAction::ApplyReplayHotkey(settings.hotkey_draft.clone());
-                }
-            });
-            match hotkey_status {
-                HotkeyStatus::GlobalActive(s) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(74, 222, 128),
-                        format!("Raccourci global système actif : {s}"),
-                    );
-                }
-                HotkeyStatus::LocalFallback { shortcut, reason } => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(250, 204, 21),
-                        format!("Mode fenêtre ({shortcut}) — {reason}"),
-                    );
-                }
-            }
-
-            ui.separator();
-            ui.heading("Enregistrement & Encodeur");
-            ui.add_enabled_ui(!outputs_active, |ui| {
-                egui::Grid::new("settings_rec_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Dossier de sortie");
-                        ui.horizontal(|ui| {
-                            ui.small(project.recording.output_dir.display().to_string());
-                            if ui.small_button("Parcourir...").clicked() {
-                                action = UiAction::ChooseRecordingDir;
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Conteneur");
-                        egui::ComboBox::from_id_salt("settings_rec_container")
-                            .selected_text(format!(".{}", project.recording.container.extension()))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut project.recording.container,
-                                    RecordingContainer::Mkv,
-                                    ".mkv (recommandé)",
-                                );
-                                ui.selectable_value(
-                                    &mut project.recording.container,
-                                    RecordingContainer::Mp4,
-                                    ".mp4",
-                                );
-                            });
-                        ui.end_row();
-
-                        ui.label("Encodeur H.264");
-                        let enc_lbl = match project.recording.encoder_preference {
-                            VideoEncoderPreference::Auto => "Auto (GPU puis x264)",
-                            VideoEncoderPreference::Nvenc => "NVIDIA NVENC",
-                            VideoEncoderPreference::Vaapi => "Linux VA-API",
-                            VideoEncoderPreference::SoftwareX264 => "Logiciel libx264",
-                        };
-                        egui::ComboBox::from_id_salt("settings_rec_encoder")
-                            .selected_text(enc_lbl)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut project.recording.encoder_preference,
-                                    VideoEncoderPreference::Auto,
-                                    "Auto (GPU puis x264)",
-                                );
-                                ui.selectable_value(
-                                    &mut project.recording.encoder_preference,
-                                    VideoEncoderPreference::Nvenc,
-                                    "NVIDIA NVENC",
-                                );
-                                ui.selectable_value(
-                                    &mut project.recording.encoder_preference,
-                                    VideoEncoderPreference::Vaapi,
-                                    "Linux VA-API",
-                                );
-                                ui.selectable_value(
-                                    &mut project.recording.encoder_preference,
-                                    VideoEncoderPreference::SoftwareX264,
-                                    "Logiciel libx264",
-                                );
-                            });
-                        ui.end_row();
-
-                        ui.label("Débit enregistrement");
-                        ui.add(
-                            egui::DragValue::new(&mut project.recording.video_bitrate_kbps)
-                                .speed(200.0)
-                                .range(1000..=100_000)
-                                .suffix(" kbps"),
-                        );
-                        ui.end_row();
-                    });
-                ui.checkbox(
-                    &mut project.recording.multitrack_audio,
-                    "Enregistrement audio multipiste (mix + pistes séparées)",
-                );
-            });
-            if outputs_active {
-                ui.small(
+                    if outputs_active {
+                        ui.small(
                     "Arrêtez le stream / enregistrement pour modifier l'encodeur ou les débits.",
                 );
-            }
+                    }
+                });
         });
 
     if !keep_open {
