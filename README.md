@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" width="160" alt="VEXS Logo" />
+  <img src="assets/logo.png?v=2" width="160" alt="VEXS Logo" />
 </p>
 
 <h1 align="center">VEXS — Video Engine & eXchange Studio</h1>
@@ -111,7 +111,7 @@ To install the `vexs` binary, icon, and application launcher into `~/.local`:
 
 ```text
 VEXS/
-├── assets/logo.png                 # Official embedded application icon
+├── assets/logo.png?v=2                 # Official embedded application icon
 ├── crates/
 │   ├── vexs-core/                  # Data model (Scenes, Sources, History, TOML config)
 │   ├── vexs-platform/              # OS-isolated capture & tray traits (Linux PipeWire/V4L2/Portal)
