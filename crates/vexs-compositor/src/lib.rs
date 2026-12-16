@@ -13,5 +13,8 @@ pub mod texture;
 pub use compositor::{Compositor, CrossfadeUniforms, DrawUniforms, TransitionState};
 pub use error::{CompositorError, Result};
 pub use overlay::{RasterizedOverlay, TextRasterConfig, rasterize_frame_rgba, rasterize_text_rgba};
-pub use readback::{AsyncFrameReadback, ReadbackFrame};
+pub use readback::{
+    AsyncFrameReadback, ReadbackFrame, ReadbackPixelFormat, ReadbackStats, YuvBufferLayout,
+    yuv_buffer_layout,
+};
 pub use texture::GpuTexture;

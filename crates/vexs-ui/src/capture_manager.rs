@@ -43,6 +43,29 @@ pub struct CaptureTickResult {
     pub error_message: Option<String>,
 }
 
+/// UI-safe snapshot of live capture states and stats published by the decoupled render thread.
+#[derive(Debug, Clone, Default)]
+pub struct CaptureSnapshot {
+    /// Live capture lifecycle state per source.
+    pub states: HashMap<SourceId, CaptureState>,
+    /// Live capture FPS/resolution/backing diagnostics per source.
+    pub stats: HashMap<SourceId, CaptureStats>,
+}
+
+impl CaptureSnapshot {
+    /// Returns the captured state for `id`, if present.
+    #[must_use]
+    pub fn state_for(&self, id: SourceId) -> Option<CaptureState> {
+        self.states.get(&id).cloned()
+    }
+
+    /// Returns the captured FPS/format stats for `id`, if present.
+    #[must_use]
+    pub fn stats_for(&self, id: SourceId) -> Option<CaptureStats> {
+        self.stats.get(&id).cloned()
+    }
+}
+
 /// Coordinates [`VideoCaptureSource`] threads for the active scene without blocking the UI.
 #[derive(Default)]
 pub struct CaptureManager {
@@ -56,16 +79,18 @@ impl CaptureManager {
         Self::default()
     }
 
-    /// Returns the live [`CaptureState`] for a video source if managed.
+    /// Returns a cloned telemetry snapshot of all active capture entries.
     #[must_use]
-    pub fn state_for(&self, id: SourceId) -> Option<CaptureState> {
-        self.captures.get(&id).map(|entry| entry.source.state())
-    }
-
-    /// Returns real-time [`CaptureStats`] (measured FPS, active format/resolution) if managed.
-    #[must_use]
-    pub fn stats_for(&self, id: SourceId) -> Option<CaptureStats> {
-        self.captures.get(&id).map(|entry| entry.source.stats())
+    pub fn snapshot(&self) -> CaptureSnapshot {
+        let mut out = CaptureSnapshot {
+            states: HashMap::with_capacity(self.captures.len()),
+            stats: HashMap::with_capacity(self.captures.len()),
+        };
+        for (&id, entry) in &self.captures {
+            out.states.insert(id, entry.source.state());
+            out.stats.insert(id, entry.source.stats());
+        }
+        out
     }
 
     /// Forces a capture source to restart (e.g. re-opening the screen picker).

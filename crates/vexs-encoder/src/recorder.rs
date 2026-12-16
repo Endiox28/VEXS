@@ -22,7 +22,19 @@ use crate::probe::{ActiveVideoEncoder, candidate_order, ensure_ffmpeg_init};
 const VIDEO_TIME_BASE: Rational = Rational(1, 90_000);
 const AUDIO_TIME_BASE: Rational = Rational(1, SAMPLE_RATE_HZ as i32);
 
-/// Raw RGBA8 video frame submitted to the recording pipeline.
+/// Input frame pixel layout submitted to the encoding pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncodedVideoFormat {
+    /// Tightly packed `Rgba8` (`width * height * 4` bytes).
+    #[default]
+    Rgba8,
+    /// GPU-converted planar `YUV420P` matching `vexs_compositor::yuv_buffer_layout`.
+    Yuv420p,
+    /// GPU-converted semi-planar `NV12` (`Y` + interleaved `UV`) matching `yuv_buffer_layout`.
+    Nv12,
+}
+
+/// Raw or GPU-converted video frame submitted to the recording pipeline.
 #[derive(Debug)]
 pub struct EncodedVideoInput {
     /// Frame width in pixels.
@@ -31,8 +43,176 @@ pub struct EncodedVideoInput {
     pub height: u32,
     /// Monotonic timestamp in nanoseconds relative to recording start.
     pub timestamp_ns: u64,
-    /// Tightly packed `Rgba8` pixel buffer (`width * height * 4`).
-    pub rgba: Vec<u8>,
+    /// Pixel memory layout (`Rgba8`, `Yuv420p`, or `Nv12`).
+    pub format: EncodedVideoFormat,
+    /// Tightly packed frame bytes ready for the encoder.
+    pub data: Vec<u8>,
+}
+
+impl EncodedVideoInput {
+    /// Constructs an `Rgba8` video input frame.
+    #[must_use]
+    pub fn rgba(width: u32, height: u32, timestamp_ns: u64, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            timestamp_ns,
+            format: EncodedVideoFormat::Rgba8,
+            data,
+        }
+    }
+}
+
+/// Reusable helper converting or uploading [`EncodedVideoInput`] into a target `yuv_frame`
+/// without per-frame heap allocations or CPU `swscale` when GPU-converted YUV matches.
+pub(crate) fn populate_yuv_video_frame(
+    input: &EncodedVideoInput,
+    target_pix_fmt: ffmpeg::format::Pixel,
+    target_w: u32,
+    target_h: u32,
+    sws_ctx: &mut Option<(u32, u32, SwsContext)>,
+    rgba_scratch: &mut Option<frame::Video>,
+    yuv_frame: &mut frame::Video,
+) -> Result<bool> {
+    let even_w = (input.width & !1) as usize;
+    let even_h = (input.height & !1) as usize;
+    if even_w < 2 || even_h < 2 {
+        return Ok(false);
+    }
+
+    if input.format == EncodedVideoFormat::Yuv420p
+        && target_pix_fmt == ffmpeg::format::Pixel::YUV420P
+        && input.width == target_w
+        && input.height == target_h
+    {
+        let y_bytes = even_w.saturating_mul(even_h);
+        let y_words = y_bytes.div_ceil(4);
+        let chroma_w = even_w / 2;
+        let chroma_h = even_h / 2;
+        let plane_words = chroma_w.saturating_mul(chroma_h).div_ceil(4);
+        let u_off = y_words.saturating_mul(4);
+        let v_off = u_off.saturating_add(plane_words.saturating_mul(4));
+        let total = v_off.saturating_add(plane_words.saturating_mul(4));
+        if input.data.len() < total {
+            return Ok(false);
+        }
+        copy_plane_rows(&input.data[..y_bytes], even_w, even_h, yuv_frame, 0);
+        copy_plane_rows(
+            &input.data[u_off..u_off + chroma_w * chroma_h],
+            chroma_w,
+            chroma_h,
+            yuv_frame,
+            1,
+        );
+        copy_plane_rows(
+            &input.data[v_off..v_off + chroma_w * chroma_h],
+            chroma_w,
+            chroma_h,
+            yuv_frame,
+            2,
+        );
+        return Ok(true);
+    }
+
+    if input.format == EncodedVideoFormat::Nv12
+        && target_pix_fmt == ffmpeg::format::Pixel::NV12
+        && input.width == target_w
+        && input.height == target_h
+    {
+        let y_bytes = even_w.saturating_mul(even_h);
+        let y_words = y_bytes.div_ceil(4);
+        let chroma_h = even_h / 2;
+        let uv_bytes = (even_w / 2).saturating_mul(chroma_h).saturating_mul(2);
+        let uv_off = y_words.saturating_mul(4);
+        let total = uv_off.saturating_add(uv_bytes.div_ceil(4).saturating_mul(4));
+        if input.data.len() < total {
+            return Ok(false);
+        }
+        copy_plane_rows(&input.data[..y_bytes], even_w, even_h, yuv_frame, 0);
+        copy_plane_rows(
+            &input.data[uv_off..uv_off + uv_bytes],
+            even_w,
+            chroma_h,
+            yuv_frame,
+            1,
+        );
+        return Ok(true);
+    }
+
+    // Fallback: RGBA8 -> target pixel format via reusable SwsContext + reusable RGBA frame.
+    let expected_rgba = (input.width as usize)
+        .saturating_mul(input.height as usize)
+        .saturating_mul(4);
+    if input.data.len() < expected_rgba {
+        return Ok(false);
+    }
+
+    let needs_sws = sws_ctx
+        .as_ref()
+        .is_none_or(|(w, h, _)| *w != input.width || *h != input.height);
+    if needs_sws {
+        let ctx = SwsContext::get(
+            ffmpeg::format::Pixel::RGBA,
+            input.width,
+            input.height,
+            target_pix_fmt,
+            target_w,
+            target_h,
+            SwsFlags::BILINEAR,
+        )?;
+        *sws_ctx = Some((input.width, input.height, ctx));
+    }
+
+    let needs_src = rgba_scratch
+        .as_ref()
+        .is_none_or(|f| f.width() != input.width || f.height() != input.height);
+    if needs_src {
+        *rgba_scratch = Some(frame::Video::new(
+            ffmpeg::format::Pixel::RGBA,
+            input.width,
+            input.height,
+        ));
+    }
+
+    let Some(src_frame) = rgba_scratch.as_mut() else {
+        return Ok(false);
+    };
+    copy_plane_rows(
+        &input.data[..expected_rgba],
+        (input.width as usize) * 4,
+        input.height as usize,
+        src_frame,
+        0,
+    );
+    if let Some((_, _, ctx)) = sws_ctx.as_mut() {
+        ctx.run(src_frame, yuv_frame)?;
+    }
+    Ok(true)
+}
+
+fn copy_plane_rows(
+    src: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    dst_frame: &mut frame::Video,
+    plane: usize,
+) {
+    let dst_stride = dst_frame.stride(plane);
+    let dst_data = dst_frame.data_mut(plane);
+    if dst_stride == row_bytes
+        && dst_data.len() >= row_bytes * rows
+        && src.len() >= row_bytes * rows
+    {
+        dst_data[..row_bytes * rows].copy_from_slice(&src[..row_bytes * rows]);
+        return;
+    }
+    for row in 0..rows {
+        let s_off = row * row_bytes;
+        let d_off = row * dst_stride;
+        if d_off + row_bytes <= dst_data.len() && s_off + row_bytes <= src.len() {
+            dst_data[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        }
+    }
 }
 
 /// Configuration for starting a local recording session.
@@ -450,6 +630,7 @@ fn run_encoder_worker(
     };
 
     let mut sws_ctx: Option<(u32, u32, SwsContext)> = None;
+    let mut rgba_scratch: Option<frame::Video> = None;
     let mut yuv_frame = frame::Video::new(pipe.video_pix_fmt, job.width, job.height);
     let mut last_video_pts: i64 = -1;
     let start_instant = Instant::now();
@@ -474,6 +655,7 @@ fn run_encoder_worker(
                 if let Err(err) = encode_video_frame(
                     &mut pipe,
                     &mut sws_ctx,
+                    &mut rgba_scratch,
                     &mut yuv_frame,
                     &job,
                     &input,
@@ -528,52 +710,22 @@ fn record_worker_error(stats: &AtomicRecordingStats, err: &EncoderError) {
 fn encode_video_frame(
     pipe: &mut OpenedPipeline,
     sws_ctx: &mut Option<(u32, u32, SwsContext)>,
+    rgba_scratch: &mut Option<frame::Video>,
     yuv_frame: &mut frame::Video,
     job: &RecordingJobConfig,
     input: &EncodedVideoInput,
     last_video_pts: &mut i64,
 ) -> Result<()> {
-    if input.width == 0 || input.height == 0 {
+    if !populate_yuv_video_frame(
+        input,
+        pipe.video_pix_fmt,
+        job.width,
+        job.height,
+        sws_ctx,
+        rgba_scratch,
+        yuv_frame,
+    )? {
         return Ok(());
-    }
-    let expected = (input.width as usize)
-        .saturating_mul(input.height as usize)
-        .saturating_mul(4);
-    if input.rgba.len() < expected {
-        return Ok(());
-    }
-
-    let needs_new_sws = sws_ctx
-        .as_ref()
-        .is_none_or(|(w, h, _)| *w != input.width || *h != input.height);
-    if needs_new_sws {
-        let ctx = SwsContext::get(
-            ffmpeg::format::Pixel::RGBA,
-            input.width,
-            input.height,
-            pipe.video_pix_fmt,
-            job.width,
-            job.height,
-            SwsFlags::BILINEAR,
-        )?;
-        *sws_ctx = Some((input.width, input.height, ctx));
-    }
-
-    let mut src_frame = frame::Video::new(ffmpeg::format::Pixel::RGBA, input.width, input.height);
-    let src_row_bytes = (input.width as usize) * 4;
-    let dst_stride = src_frame.stride(0);
-    let dst_data = src_frame.data_mut(0);
-    for row in 0..input.height as usize {
-        let s_off = row * src_row_bytes;
-        let d_off = row * dst_stride;
-        if d_off + src_row_bytes <= dst_data.len() && s_off + src_row_bytes <= input.rgba.len() {
-            dst_data[d_off..d_off + src_row_bytes]
-                .copy_from_slice(&input.rgba[s_off..s_off + src_row_bytes]);
-        }
-    }
-
-    if let Some((_, _, ctx)) = sws_ctx.as_mut() {
-        ctx.run(&src_frame, yuv_frame)?;
     }
 
     let raw_pts = ((u128::from(input.timestamp_ns) * 90_000) / 1_000_000_000) as i64;

@@ -7,15 +7,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use tracing::{error, warn};
-use vexs_compositor::{AsyncFrameReadback, Compositor};
+use tracing::warn;
+use vexs_compositor::Compositor;
 use vexs_core::{
     AudioChannelConfig, AudioSourceKind, CommandHistory, SceneId, SceneItem, ScreenCaptureTarget,
     SourceId, SourceKind, StudioProject, UiMode,
 };
 use vexs_encoder::{
-    EncodedVideoInput, OutputSession, OutputSessionConfig, SessionTelemetry,
-    probe_media_duration_secs, trim_media_lossless,
+    OutputSession, OutputSessionConfig, SessionTelemetry, probe_media_duration_secs,
+    trim_media_lossless,
 };
 use vexs_platform::{
     SystemTrayHandle, TrayAction, list_audio_sources, list_webcams, spawn_system_tray,
@@ -25,41 +25,33 @@ use crate::audio_manager::AudioManager;
 use crate::canvas_view::{
     CanvasAction, CanvasDragState, show_canvas_preview, show_multiview_grid, show_program_monitor,
 };
-use crate::capture_manager::CaptureManager;
+use crate::capture_manager::CaptureSnapshot;
 use crate::hotkeys::HotkeyService;
 use crate::logo::StudioLogo;
-use crate::media_manager::MediaManager;
 use crate::panels::{
     AudioPickerState, SettingsModalState, TrimModalState, UiAction, WebcamPickerState,
     build_image_item, configure_studio_style, show_about_modal, show_audio_picker_modal,
     show_bottom_dock, show_settings_modal, show_source_inspector, show_status_bar, show_top_bar,
     show_trim_modal, show_webcam_picker_modal,
 };
+use crate::render_worker::{RenderSceneSnapshot, RenderWorker, SourceSizeLookup};
 use crate::websocket::{
     DEFAULT_WS_BIND_ADDR, StudioWsSnapshot, WsApiServer, WsCommandKind, WsSceneInfo,
 };
 
-struct ActiveOutputSession {
-    session: OutputSession,
-    started_at: Instant,
-    next_schedule: Instant,
-    frame_interval: Duration,
-}
-
-/// Main GUI application managing project state, GPU compositor, and user interactions.
+/// Main GUI application managing project state, decoupled GPU render clock, and user interactions.
 pub struct VexsApp {
     project: StudioProject,
-    compositor: Compositor,
-    capture_manager: CaptureManager,
-    media_manager: MediaManager,
+    render_worker: RenderWorker,
+    size_lookup: SourceSizeLookup,
+    capture_snapshot: CaptureSnapshot,
     audio_manager: AudioManager,
     hotkeys: HotkeyService,
     ws_server: WsApiServer,
     tray: Option<Box<dyn SystemTrayHandle>>,
     window_hidden: bool,
     last_autosave: Instant,
-    readback: AsyncFrameReadback,
-    output_session: Option<ActiveOutputSession>,
+    output_session: Option<OutputSession>,
     canvas_texture_id: egui::TextureId,
     preview_texture_id: egui::TextureId,
     logo_texture: egui::TextureHandle,
@@ -78,12 +70,22 @@ pub struct VexsApp {
     status_message: Option<(String, bool)>,
     show_inspector: bool,
     pending_fit_ids: Vec<SourceId>,
-    pending_transition: bool,
     last_replay_duration_secs: u32,
+    last_pushed_snapshot: Option<RenderSnapshotCache>,
     webcam_picker: WebcamPickerState,
     audio_picker: AudioPickerState,
     settings_modal: SettingsModalState,
     trim_modal: TrimModalState,
+}
+
+#[derive(PartialEq)]
+struct RenderSnapshotCache {
+    canvas: vexs_core::CanvasConfig,
+    scenes: Vec<vexs_core::Scene>,
+    program_scene_id: Option<SceneId>,
+    preview_scene_id: Option<SceneId>,
+    multiview_open: bool,
+    has_audio_channels: bool,
 }
 
 impl VexsApp {
@@ -142,19 +144,34 @@ impl VexsApp {
         let initial_replay_secs = project.replay.duration_secs;
         let hotkey_draft = project.replay.save_hotkey.clone();
         let initial_program_scene = project.active_scene_id;
+        let initial_sizes = compositor.collect_natural_sizes(&project.scenes);
+        let initial_snapshot = RenderSceneSnapshot {
+            canvas: project.canvas,
+            scenes: project.scenes.clone(),
+            program_scene_id: initial_program_scene,
+            preview_scene_id: None,
+            multiview_open: false,
+            has_audio_channels: !project.audio.channels.is_empty(),
+        };
+        let render_worker = RenderWorker::start(
+            render_state.device.clone(),
+            render_state.queue.clone(),
+            cc.egui_ctx.clone(),
+            initial_snapshot,
+            compositor,
+        );
 
         Ok(Self {
             project,
-            compositor,
-            capture_manager: CaptureManager::new(),
-            media_manager: MediaManager::default(),
+            render_worker,
+            size_lookup: SourceSizeLookup::default(),
+            capture_snapshot: CaptureSnapshot::default(),
             audio_manager,
             hotkeys,
             ws_server,
             tray,
             window_hidden: false,
             last_autosave: Instant::now(),
-            readback: AsyncFrameReadback::new(3),
             output_session: None,
             canvas_texture_id,
             preview_texture_id,
@@ -174,8 +191,8 @@ impl VexsApp {
             status_message: restored_msg,
             show_inspector: true,
             pending_fit_ids: Vec::new(),
-            pending_transition: false,
             last_replay_duration_secs: initial_replay_secs,
+            last_pushed_snapshot: None,
             webcam_picker: WebcamPickerState {
                 resolution_preset: 1,
                 fps: 30,
@@ -187,6 +204,11 @@ impl VexsApp {
                 ..SettingsModalState::default()
             },
             trim_modal: TrimModalState::default(),
+        })
+        .map(|mut app| {
+            let _ = &initial_sizes;
+            app.push_render_snapshot_if_changed();
+            app
         })
     }
 
@@ -243,23 +265,23 @@ impl VexsApp {
         let fps = (self.project.canvas.fps_num as f64 / self.project.canvas.fps_den.max(1) as f64)
             .max(1.0);
         let now = Instant::now();
-        self.output_session = Some(ActiveOutputSession {
-            session,
-            started_at: now,
-            next_schedule: now,
-            frame_interval: Duration::from_secs_f64(1.0 / fps),
-        });
+        let frame_interval = Duration::from_secs_f64(1.0 / fps);
+        if let Some(sink) = session.video_sink() {
+            self.render_worker.attach_output(sink, frame_interval, now);
+        }
+        self.output_session = Some(session);
         Ok(())
     }
 
     fn teardown_session_if_idle(&mut self) {
-        let should_stop = self.output_session.as_ref().is_some_and(|active| {
-            let tel = active.session.telemetry();
+        let should_stop = self.output_session.as_ref().is_some_and(|session| {
+            let tel = session.telemetry();
             !tel.record_active && !tel.stream_active && !tel.replay_active
         });
         if should_stop {
-            if let Some(mut active) = self.output_session.take() {
-                active.session.shutdown();
+            self.render_worker.detach_output();
+            if let Some(mut session) = self.output_session.take() {
+                session.shutdown();
             }
             self.audio_manager
                 .detach_recorder(&self.project.audio.channels);
@@ -267,8 +289,9 @@ impl VexsApp {
     }
 
     fn shutdown_all_outputs(&mut self) {
-        if let Some(mut active) = self.output_session.take() {
-            active.session.shutdown();
+        self.render_worker.detach_output();
+        if let Some(mut session) = self.output_session.take() {
+            session.shutdown();
         }
         self.audio_manager
             .detach_recorder(&self.project.audio.channels);
@@ -300,15 +323,12 @@ impl VexsApp {
             Vec::new()
         };
 
-        let Some(active) = self.output_session.as_ref() else {
+        let Some(session) = self.output_session.as_ref() else {
             return;
         };
-        match active
-            .session
-            .start_recording(output_path.clone(), audio_bitrate, extra)
-        {
+        match session.start_recording(output_path.clone(), audio_bitrate, extra) {
             Ok(()) => {
-                let enc = active.session.active_encoder().display_label();
+                let enc = session.active_encoder().display_label();
                 self.set_status(
                     format!("Enregistrement démarré ({enc}) → {}", output_path.display()),
                     false,
@@ -322,10 +342,10 @@ impl VexsApp {
     }
 
     fn stop_recording(&mut self) {
-        let Some(active) = self.output_session.as_ref() else {
+        let Some(session) = self.output_session.as_ref() else {
             return;
         };
-        let res = active.session.stop_recording();
+        let res = session.stop_recording();
         self.teardown_session_if_idle();
         match res {
             Ok(path) => {
@@ -344,16 +364,16 @@ impl VexsApp {
             self.set_status(err, true);
             return;
         }
-        let Some(active) = self.output_session.as_ref() else {
+        let Some(session) = self.output_session.as_ref() else {
             return;
         };
-        match active.session.start_streaming(
+        match session.start_streaming(
             self.project.streaming.protocol,
             self.project.streaming.server_url.clone(),
             self.project.streaming.stream_key.clone(),
         ) {
             Ok(()) => {
-                let enc = active.session.active_encoder().display_label();
+                let enc = session.active_encoder().display_label();
                 self.set_status(
                     format!(
                         "Stream en direct démarré ({enc} • {})",
@@ -370,10 +390,10 @@ impl VexsApp {
     }
 
     fn stop_streaming(&mut self) {
-        let Some(active) = self.output_session.as_ref() else {
+        let Some(session) = self.output_session.as_ref() else {
             return;
         };
-        let res = active.session.stop_streaming();
+        let res = session.stop_streaming();
         self.teardown_session_if_idle();
         match res {
             Ok(()) => self.set_status("Stream arrêté", false),
@@ -385,12 +405,10 @@ impl VexsApp {
         let currently_active = self
             .output_session
             .as_ref()
-            .is_some_and(|a| a.session.telemetry().replay_active);
+            .is_some_and(|s| s.telemetry().replay_active);
         if currently_active {
-            if let Some(active) = self.output_session.as_ref() {
-                let _ = active
-                    .session
-                    .set_replay_buffer(false, self.project.replay.duration_secs);
+            if let Some(session) = self.output_session.as_ref() {
+                let _ = session.set_replay_buffer(false, self.project.replay.duration_secs);
             }
             self.teardown_session_if_idle();
             self.set_status("Replay Buffer arrêté", false);
@@ -399,11 +417,8 @@ impl VexsApp {
                 self.set_status(err, true);
                 return;
             }
-            if let Some(active) = self.output_session.as_ref() {
-                match active
-                    .session
-                    .set_replay_buffer(true, self.project.replay.duration_secs)
-                {
+            if let Some(session) = self.output_session.as_ref() {
+                match session.set_replay_buffer(true, self.project.replay.duration_secs) {
                     Ok(()) => {
                         self.last_replay_duration_secs = self.project.replay.duration_secs;
                         self.set_status(
@@ -424,16 +439,16 @@ impl VexsApp {
     }
 
     fn save_replay_now(&mut self) {
-        let Some(active) = self.output_session.as_ref() else {
+        let Some(session) = self.output_session.as_ref() else {
             self.set_status("Démarrez d'abord le Replay Buffer", true);
             return;
         };
-        if !active.session.telemetry().replay_active {
+        if !session.telemetry().replay_active {
             self.set_status("Le Replay Buffer n'est pas actif", true);
             return;
         }
         let path = self.unique_output_path("replay");
-        match active.session.save_replay(path) {
+        match session.save_replay(path) {
             Ok(saved) => {
                 self.last_saved_clip = Some(saved.clone());
                 self.set_status(format!("Replay sauvegardé → {}", saved.display()), false);
@@ -484,10 +499,43 @@ impl VexsApp {
         self.drag_state = None;
         self.drag_snapshot = None;
         self.inspector_snapshot = None;
-        self.pending_transition = false;
         if self.project.ui_mode == UiMode::Simple {
             self.studio_mode = false;
         }
+        self.push_render_snapshot_if_changed();
+    }
+
+    fn push_render_snapshot_if_changed(&mut self) {
+        let program_id = self
+            .program_scene_id
+            .filter(|id| self.project.scenes.iter().any(|s| s.id == *id))
+            .or(self.project.active_scene_id);
+        let preview_id = if self.studio_mode && self.project.ui_mode == UiMode::Advanced {
+            self.project.active_scene_id
+        } else {
+            None
+        };
+        let has_audio_channels = !self.project.audio.channels.is_empty();
+        let next_cache = RenderSnapshotCache {
+            canvas: self.project.canvas,
+            scenes: self.project.scenes.clone(),
+            program_scene_id: program_id,
+            preview_scene_id: preview_id,
+            multiview_open: self.multiview_open,
+            has_audio_channels,
+        };
+        if self.last_pushed_snapshot.as_ref() == Some(&next_cache) {
+            return;
+        }
+        self.render_worker.update_snapshot(RenderSceneSnapshot {
+            canvas: next_cache.canvas,
+            scenes: next_cache.scenes.clone(),
+            program_scene_id: next_cache.program_scene_id,
+            preview_scene_id: next_cache.preview_scene_id,
+            multiview_open: next_cache.multiview_open,
+            has_audio_channels: next_cache.has_audio_channels,
+        });
+        self.last_pushed_snapshot = Some(next_cache);
     }
 
     fn add_image_path(&mut self, path: PathBuf) {
@@ -677,7 +725,8 @@ impl VexsApp {
                 {
                     *restore_token = None;
                 }
-                self.capture_manager.restart(id);
+                self.push_render_snapshot_if_changed();
+                self.render_worker.restart_capture(id);
                 self.set_status(
                     "Sélectionnez la nouvelle source dans le portail système...",
                     false,
@@ -839,7 +888,7 @@ impl VexsApp {
                 }
             }
             UiAction::RestartMedia(id) => {
-                self.media_manager.restart(id);
+                self.render_worker.restart_media(id);
                 if let Some(scene) = self.project.active_scene_mut()
                     && let Some(item) = scene.find_item_mut(id)
                     && let SourceKind::MediaFile { playing, .. } = &mut item.kind
@@ -884,7 +933,9 @@ impl VexsApp {
                     if !self.studio_mode {
                         self.program_scene_id = Some(id);
                         if changed {
-                            self.pending_transition = true;
+                            self.push_render_snapshot_if_changed();
+                            self.render_worker
+                                .trigger_transition(self.project.transition);
                         }
                     }
                     self.selected_item_id = None;
@@ -960,7 +1011,7 @@ impl VexsApp {
                 if let Some(scene) = self.project.active_scene_mut()
                     && let Some(item) = scene.find_item_mut(id)
                 {
-                    let nat = self.compositor.item_natural_size(item);
+                    let nat = self.size_lookup.item_natural_size(item);
                     item.transform.fit_to_canvas(nat, canvas_size);
                     self.history.record("Ajuster source au canevas", before);
                 }
@@ -974,7 +1025,7 @@ impl VexsApp {
                 if let Some(scene) = self.project.active_scene_mut()
                     && let Some(item) = scene.find_item_mut(id)
                 {
-                    let nat = self.compositor.item_natural_size(item);
+                    let nat = self.size_lookup.item_natural_size(item);
                     item.transform.center_in_canvas(nat, canvas_size);
                     self.history.record("Centrer source", before);
                 }
@@ -1015,7 +1066,7 @@ impl VexsApp {
                 let is_rec = self
                     .output_session
                     .as_ref()
-                    .is_some_and(|a| a.session.telemetry().record_active);
+                    .is_some_and(|s| s.telemetry().record_active);
                 if is_rec {
                     self.stop_recording();
                 } else {
@@ -1026,7 +1077,7 @@ impl VexsApp {
                 let is_live = self
                     .output_session
                     .as_ref()
-                    .is_some_and(|a| a.session.telemetry().stream_active);
+                    .is_some_and(|s| s.telemetry().stream_active);
                 if is_live {
                     self.stop_streaming();
                 } else {
@@ -1053,7 +1104,9 @@ impl VexsApp {
             UiAction::TriggerStudioTransition => {
                 if let Some(preview_id) = self.project.active_scene_id {
                     self.program_scene_id = Some(preview_id);
-                    self.pending_transition = true;
+                    self.push_render_snapshot_if_changed();
+                    self.render_worker
+                        .trigger_transition(self.project.transition);
                 }
             }
             UiAction::ToggleUiMode => {
@@ -1137,12 +1190,9 @@ impl VexsApp {
                 }
             }
             UiAction::AddChapterMarker => {
-                if let Some(active) = self.output_session.as_ref() {
-                    let next_idx = active.session.telemetry().chapter_count + 1;
-                    match active
-                        .session
-                        .add_chapter_marker(format!("Chapitre {next_idx}"))
-                    {
+                if let Some(session) = self.output_session.as_ref() {
+                    let next_idx = session.telemetry().chapter_count + 1;
+                    match session.add_chapter_marker(format!("Chapitre {next_idx}")) {
                         Ok(ch) => {
                             let secs = ch.start_ms / 1000;
                             self.set_status(
@@ -1244,59 +1294,83 @@ impl VexsApp {
         }
     }
 
-    fn sync_and_render_canvas(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn sync_render_thread(&mut self, frame: &eframe::Frame) {
         let Some(render_state) = frame.wgpu_render_state() else {
             return;
         };
 
-        let canvas = self.project.canvas;
-        let prev_output_size = self.compositor.output_size();
-        let mut status_err: Option<String> = None;
+        if let Some(fb) = self.render_worker.poll_feedback() {
+            self.size_lookup = fb.size_lookup;
+            self.capture_snapshot = fb.capture_snapshot;
 
-        let load_errors = self.compositor.sync_all_scenes_resources(
-            &render_state.device,
-            &render_state.queue,
-            &self.project.scenes,
-        );
-        if let Some((_id, first_err)) = load_errors.first() {
-            status_err = Some(format!("Erreur ressource : {first_err}"));
-        }
+            for (source_id, new_token) in fb.updated_restore_tokens {
+                for scene in &mut self.project.scenes {
+                    if let Some(item) = scene.find_item_mut(source_id)
+                        && let SourceKind::ScreenCapture {
+                            restore_token: token_slot,
+                            ..
+                        } = &mut item.kind
+                    {
+                        *token_slot = Some(new_token.clone());
+                    }
+                }
+            }
 
-        let cap_tick = self.capture_manager.tick_scenes(
-            &mut self.project.scenes,
-            &mut self.compositor,
-            &render_state.device,
-            &render_state.queue,
-        );
-        let (media_frame, media_playing, media_ready, media_err) = self.media_manager.tick_scenes(
-            &self.project.scenes,
-            &mut self.compositor,
-            &render_state.device,
-            &render_state.queue,
-        );
-        let has_live_captures = cap_tick.has_live_captures || media_playing;
-        let received_any_frame = cap_tick.received_any_frame || media_frame;
-        self.pending_fit_ids.extend(cap_tick.newly_ready_sources);
-        self.pending_fit_ids.extend(media_ready);
-        if status_err.is_none() {
-            status_err = cap_tick.error_message.or(media_err);
-        }
+            self.pending_fit_ids.extend(fb.newly_ready_sources);
 
-        if let Some(audio_err) = self
-            .audio_manager
-            .sync_channels(&self.project.audio, &mut self.media_manager)
-            && self.status_message.is_none()
-        {
-            self.set_status(audio_err, true);
+            if let Some(err_msg) = fb.error_message
+                && self.status_message.is_none()
+            {
+                self.set_status(err_msg, true);
+            }
+
+            if let Some((out_view, prev_view)) = fb.resized_views {
+                let mut renderer = render_state.renderer.write();
+                renderer.update_egui_texture_from_wgpu_texture(
+                    &render_state.device,
+                    &out_view,
+                    wgpu::FilterMode::Linear,
+                    self.canvas_texture_id,
+                );
+                renderer.update_egui_texture_from_wgpu_texture(
+                    &render_state.device,
+                    &prev_view,
+                    wgpu::FilterMode::Linear,
+                    self.preview_texture_id,
+                );
+            }
+
+            if self.multiview_open {
+                let mut renderer = render_state.renderer.write();
+                let active_scene_ids: std::collections::HashSet<SceneId> =
+                    self.project.scenes.iter().map(|s| s.id).collect();
+                self.multiview_textures.retain(|id, tex_id| {
+                    if active_scene_ids.contains(id) {
+                        true
+                    } else {
+                        renderer.free_texture(tex_id);
+                        false
+                    }
+                });
+                for (scene_id, view) in fb.multiview_views {
+                    self.multiview_textures.entry(scene_id).or_insert_with(|| {
+                        renderer.register_native_texture(
+                            &render_state.device,
+                            &view,
+                            wgpu::FilterMode::Linear,
+                        )
+                    });
+                }
+            }
         }
 
         // Fit newly added oversized images/streams/media across active scene.
-        let canvas_w = canvas.width as f32;
-        let canvas_h = canvas.height as f32;
+        let canvas_w = self.project.canvas.width as f32;
+        let canvas_h = self.project.canvas.height as f32;
         if let Some(scene) = self.project.active_scene_mut() {
             for pending_id in self.pending_fit_ids.drain(..) {
                 if let Some(item) = scene.find_item_mut(pending_id) {
-                    let nat = self.compositor.item_natural_size(item);
+                    let nat = self.size_lookup.item_natural_size(item);
                     if nat[0] > canvas_w * 0.85 || nat[1] > canvas_h * 0.85 {
                         item.transform
                             .fit_to_canvas(nat, [canvas_w * 0.75, canvas_h * 0.75]);
@@ -1313,117 +1387,31 @@ impl VexsApp {
             }
         }
 
-        if self.pending_transition {
-            self.pending_transition = false;
-            self.compositor.trigger_transition(
-                &render_state.device,
-                &render_state.queue,
-                self.project.transition,
-            );
-        }
-
-        let program_id = self
-            .program_scene_id
-            .filter(|id| self.project.scenes.iter().any(|s| s.id == *id))
-            .or(self.project.active_scene_id);
-        let preview_id = if self.studio_mode && self.project.ui_mode == UiMode::Advanced {
-            self.project.active_scene_id
-        } else {
-            None
-        };
-
-        if let Some(prog_id) = program_id
-            && let Err(err) = self.compositor.render_studio_frame_with_multiview(
-                &render_state.device,
-                &render_state.queue,
-                &canvas,
-                &self.project.scenes,
-                prog_id,
-                preview_id,
-                self.multiview_open,
-            )
+        if let Some(audio_err) = self
+            .audio_manager
+            .sync_channels(&self.project.audio, &self.render_worker)
+            && self.status_message.is_none()
         {
-            error!(error = %err, "compositor render failed");
-            status_err = Some(format!("Erreur rendu GPU : {err}"));
-        }
-
-        if self.multiview_open {
-            let mut renderer = render_state.renderer.write();
-            let active_scene_ids: std::collections::HashSet<SceneId> =
-                self.project.scenes.iter().map(|s| s.id).collect();
-            self.multiview_textures.retain(|id, tex_id| {
-                if active_scene_ids.contains(id) {
-                    true
-                } else {
-                    renderer.free_texture(tex_id);
-                    false
-                }
-            });
-            for scene in &self.project.scenes {
-                if let Some(view) = self.compositor.multiview_view(scene.id)
-                    && !self.multiview_textures.contains_key(&scene.id)
-                {
-                    let tid = renderer.register_native_texture(
-                        &render_state.device,
-                        view,
-                        wgpu::FilterMode::Linear,
-                    );
-                    self.multiview_textures.insert(scene.id, tid);
-                }
-            }
+            self.set_status(audio_err, true);
         }
 
         // Update replay buffer window duration live if adjusted in Settings.
         if self.project.replay.duration_secs != self.last_replay_duration_secs {
             self.last_replay_duration_secs = self.project.replay.duration_secs;
-            if let Some(active) = self.output_session.as_ref()
-                && active.session.telemetry().replay_active
+            if let Some(session) = self.output_session.as_ref()
+                && session.telemetry().replay_active
             {
-                let _ = active
-                    .session
-                    .set_replay_buffer(true, self.project.replay.duration_secs);
+                let _ = session.set_replay_buffer(true, self.project.replay.duration_secs);
             }
         }
 
-        // Non-blocking async GPU readback for the shared FFmpeg encode pipeline.
-        let mut session_active = false;
         let mut record_err: Option<String> = None;
         let mut stream_err: Option<String> = None;
-        if let Some(active) = self.output_session.as_mut() {
-            session_active = true;
-            while let Some(done_frame) = self.readback.try_collect_frame(&render_state.device) {
-                let _pushed = active.session.try_push_video_frame(EncodedVideoInput {
-                    width: done_frame.width,
-                    height: done_frame.height,
-                    timestamp_ns: done_frame.timestamp_ns,
-                    rgba: done_frame.rgba,
-                });
-            }
-
-            let now = Instant::now();
-            if now >= active.next_schedule {
-                let [w, h] = self.compositor.output_size();
-                let ts_ns = active.started_at.elapsed().as_nanos() as u64;
-                if self.readback.schedule_copy(
-                    &render_state.device,
-                    &render_state.queue,
-                    self.compositor.output_texture(),
-                    w,
-                    h,
-                    ts_ns,
-                ) {
-                    active.next_schedule += active.frame_interval;
-                    if now > active.next_schedule + active.frame_interval {
-                        active.next_schedule = now + active.frame_interval;
-                    }
-                }
-            }
-
-            let tel = active.session.telemetry();
+        if let Some(session) = self.output_session.as_ref() {
+            let tel = session.telemetry();
             record_err = tel.record_error;
             stream_err = tel.stream_error;
         }
-
         if let Some(err) = record_err {
             self.stop_recording();
             self.set_status(format!("Enregistrement interrompu : {err}"), true);
@@ -1433,31 +1421,6 @@ impl VexsApp {
             self.set_status(format!("Stream interrompu : {err}"), true);
         }
 
-        if let Some(err_msg) = status_err {
-            self.set_status(err_msg, true);
-        }
-
-        if self.compositor.output_size() != prev_output_size {
-            let mut renderer = render_state.renderer.write();
-            renderer.update_egui_texture_from_wgpu_texture(
-                &render_state.device,
-                self.compositor.output_view(),
-                wgpu::FilterMode::Linear,
-                self.canvas_texture_id,
-            );
-            renderer.update_egui_texture_from_wgpu_texture(
-                &render_state.device,
-                self.compositor.preview_view(),
-                wgpu::FilterMode::Linear,
-                self.preview_texture_id,
-            );
-        }
-
-        let has_watched_text = self
-            .project
-            .active_scene()
-            .is_some_and(|s| self.compositor.has_watched_text_sources(s));
-
         if self.last_autosave.elapsed() >= Duration::from_secs(30) {
             self.last_autosave = Instant::now();
             if let Err(err) = self.project.save_default_session() {
@@ -1465,16 +1428,7 @@ impl VexsApp {
             }
         }
 
-        if received_any_frame || self.compositor.is_transitioning() || self.multiview_open {
-            ctx.request_repaint();
-        } else if has_live_captures || session_active {
-            ctx.request_repaint_after(Duration::from_millis(8));
-        } else if !self.project.audio.channels.is_empty() {
-            // Keep vu-meters smooth at ~60 FPS when audio channels are present.
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if has_watched_text {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
+        self.push_render_snapshot_if_changed();
     }
 }
 
@@ -1530,7 +1484,9 @@ impl eframe::App for VexsApp {
                         Some((id, name)) => {
                             let _ = self.project.set_active_scene(id);
                             self.program_scene_id = Some(id);
-                            self.pending_transition = true;
+                            self.push_render_snapshot_if_changed();
+                            self.render_worker
+                                .trigger_transition(self.project.transition);
                             Ok(serde_json::json!({ "scene": name }))
                         }
                         None => Err(format!("Scène introuvable : {query}")),
@@ -1541,7 +1497,7 @@ impl eframe::App for VexsApp {
                     let ok = self
                         .output_session
                         .as_ref()
-                        .is_some_and(|a| a.session.telemetry().replay_active);
+                        .is_some_and(|s| s.telemetry().replay_active);
                     if ok {
                         Ok(serde_json::json!({ "saved": true }))
                     } else {
@@ -1553,7 +1509,7 @@ impl eframe::App for VexsApp {
                     let active = self
                         .output_session
                         .as_ref()
-                        .is_some_and(|a| a.session.telemetry().record_active);
+                        .is_some_and(|s| s.telemetry().record_active);
                     Ok(serde_json::json!({ "recordingActive": active }))
                 }
                 WsCommandKind::ToggleStream => {
@@ -1561,21 +1517,20 @@ impl eframe::App for VexsApp {
                     let active = self
                         .output_session
                         .as_ref()
-                        .is_some_and(|a| a.session.telemetry().stream_active);
+                        .is_some_and(|s| s.telemetry().stream_active);
                     Ok(serde_json::json!({ "streamingActive": active }))
                 }
             };
             let _ = cmd.reply_tx.send(reply);
         }
 
-        self.sync_and_render_canvas(&ctx, frame);
+        self.sync_render_thread(frame);
 
         let telemetry: SessionTelemetry = self
             .output_session
             .as_ref()
-            .map_or_else(SessionTelemetry::default, |active| {
-                active.session.telemetry()
-            });
+            .map_or_else(SessionTelemetry::default, OutputSession::telemetry);
+        let compositor_tel = self.render_worker.telemetry();
 
         let preview_name = self
             .project
@@ -1627,7 +1582,7 @@ impl eframe::App for VexsApp {
             .show(ui, |ui| {
                 show_status_bar(
                     ui,
-                    self.compositor.measured_fps(),
+                    &compositor_tel,
                     &telemetry,
                     self.hotkeys.status(),
                     &self.ws_server.status_label(),
@@ -1643,7 +1598,7 @@ impl eframe::App for VexsApp {
                 show_bottom_dock(
                     ui,
                     &mut self.project,
-                    &self.capture_manager,
+                    &self.capture_snapshot,
                     &self.audio_manager,
                     &telemetry,
                     &mut self.selected_item_id,
@@ -1665,8 +1620,8 @@ impl eframe::App for VexsApp {
                     show_source_inspector(
                         ui,
                         &mut self.project,
-                        &self.compositor,
-                        &self.capture_manager,
+                        &self.size_lookup,
+                        &self.capture_snapshot,
                         self.selected_item_id,
                     )
                 });
@@ -1760,7 +1715,7 @@ impl eframe::App for VexsApp {
                                 ui,
                                 &canvas,
                                 scene,
-                                &self.compositor,
+                                &self.size_lookup,
                                 self.preview_texture_id,
                                 &mut self.selected_item_id,
                                 &mut self.drag_state,
@@ -1802,7 +1757,7 @@ impl eframe::App for VexsApp {
                         ui,
                         &canvas,
                         scene,
-                        &self.compositor,
+                        &self.size_lookup,
                         self.canvas_texture_id,
                         &mut self.selected_item_id,
                         &mut self.drag_state,
@@ -1848,12 +1803,12 @@ impl eframe::App for VexsApp {
             warn!(error = %err, "failed to save session.toml on exit");
         }
         self.ws_server.shutdown();
+        self.render_worker.detach_output();
         self.shutdown_all_outputs();
+        self.render_worker.shutdown();
         if let Some(tray) = self.tray.as_mut() {
             tray.shutdown();
         }
-        self.media_manager.stop_all();
-        self.capture_manager.stop_all();
         self.audio_manager.shutdown();
     }
 }

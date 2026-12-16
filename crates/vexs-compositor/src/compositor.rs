@@ -854,6 +854,18 @@ impl Compositor {
         self.multiview_size
     }
 
+    /// Collects natural `[width, height]` sizes of all items across `scenes`.
+    #[must_use]
+    pub fn collect_natural_sizes(&self, scenes: &[Scene]) -> HashMap<SourceId, [f32; 2]> {
+        let mut out = HashMap::new();
+        for scene in scenes {
+            for item in &scene.items {
+                out.insert(item.id, self.item_natural_size(item));
+            }
+        }
+        out
+    }
+
     /// Returns the current off-screen target dimensions `[width, height]`.
     #[must_use]
     pub const fn output_size(&self) -> [u32; 2] {

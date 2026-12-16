@@ -145,9 +145,12 @@ pub trait VideoCaptureSource: Send {
     fn label(&self) -> &str;
 }
 
+const MAX_MAILBOX_POOL_BUFFERS: usize = 4;
+
 /// Non-blocking single-slot mailbox keeping only the freshest [`VideoFrame`].
 ///
 /// Overwrites stale frames instead of queueing so compositor latency stays bounded to 1 frame.
+/// Recycles backing `Vec<u8>` allocations without zero-filling steady-state buffers.
 #[derive(Debug, Clone, Default)]
 pub struct LatestFrameMailbox {
     inner: Arc<Mutex<MailboxInner>>,
@@ -156,7 +159,7 @@ pub struct LatestFrameMailbox {
 #[derive(Debug, Default)]
 struct MailboxInner {
     latest: Option<VideoFrame>,
-    recycled: Option<Vec<u8>>,
+    recycled: Vec<Vec<u8>>,
 }
 
 impl LatestFrameMailbox {
@@ -166,16 +169,18 @@ impl LatestFrameMailbox {
         Self::default()
     }
 
-    /// Takes a recycled buffer if available, or returns an empty `Vec`.
+    /// Takes a recycled buffer sized to `required_len` without unnecessary zero-fills.
     #[must_use]
     pub fn take_scratch(&self, required_len: usize) -> Vec<u8> {
         let mut buf = self
             .inner
             .lock()
             .ok()
-            .and_then(|mut guard| guard.recycled.take())
+            .and_then(|mut guard| guard.recycled.pop())
             .unwrap_or_default();
-        buf.resize(required_len, 0);
+        if buf.len() != required_len {
+            buf.resize(required_len, 0);
+        }
         buf
     }
 
@@ -183,8 +188,9 @@ impl LatestFrameMailbox {
     pub fn publish(&self, frame: VideoFrame) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(old) = guard.latest.replace(frame)
+            && guard.recycled.len() < MAX_MAILBOX_POOL_BUFFERS
         {
-            guard.recycled = Some(old.data);
+            guard.recycled.push(old.data);
         }
     }
 
@@ -197,13 +203,15 @@ impl LatestFrameMailbox {
             .and_then(|mut guard| guard.latest.take())
     }
 
-    /// Returns a consumed frame buffer to the producer pool.
-    pub fn recycle(&self, mut buffer: Vec<u8>) {
-        buffer.clear();
+    /// Returns a consumed frame buffer to the producer pool while keeping its length/capacity.
+    pub fn recycle(&self, buffer: Vec<u8>) {
+        if buffer.capacity() == 0 {
+            return;
+        }
         if let Ok(mut guard) = self.inner.try_lock()
-            && guard.recycled.is_none()
+            && guard.recycled.len() < MAX_MAILBOX_POOL_BUFFERS
         {
-            guard.recycled = Some(buffer);
+            guard.recycled.push(buffer);
         }
     }
 }

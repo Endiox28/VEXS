@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use vexs_audio::{MeterSnapshot, linear_to_db};
-use vexs_compositor::Compositor;
 use vexs_core::{
     AudioChannelId, AudioSourceKind, CommandHistory, EncodingPreset, MAX_REPLAY_DURATION_SECS,
     MIN_REPLAY_DURATION_SECS, RecordingContainer, SceneId, SceneItem, SourceId, SourceKind,
@@ -15,8 +14,9 @@ use vexs_encoder::SessionTelemetry;
 use vexs_platform::{AudioDeviceInfo, AudioDeviceKind, CaptureState, VideoDeviceInfo};
 
 use crate::audio_manager::AudioManager;
-use crate::capture_manager::CaptureManager;
+use crate::capture_manager::CaptureSnapshot;
 use crate::hotkeys::HotkeyStatus;
+use crate::render_worker::{CompositorTelemetry, SourceSizeLookup};
 
 /// State for the quick lossless trim modal (`remux` without re-encoding).
 #[derive(Debug, Default)]
@@ -341,8 +341,8 @@ pub fn show_top_bar(
 pub fn show_source_inspector(
     ui: &mut egui::Ui,
     project: &mut StudioProject,
-    compositor: &Compositor,
-    capture_manager: &CaptureManager,
+    size_lookup: &SourceSizeLookup,
+    capture_snapshot: &CaptureSnapshot,
     selected_item_id: Option<SourceId>,
 ) -> UiAction {
     let mut action = UiAction::None;
@@ -370,7 +370,7 @@ pub fn show_source_inspector(
         return action;
     };
 
-    let natural = compositor.item_natural_size(item);
+    let natural = size_lookup.item_natural_size(item);
 
     ui.label(egui::RichText::new(&item.name).strong());
     match &item.kind {
@@ -455,11 +455,11 @@ pub fn show_source_inspector(
         }
     }
 
-    if let Some(state) = capture_manager.state_for(sel_id) {
+    if let Some(state) = capture_snapshot.state_for(sel_id) {
         let (status_txt, status_color) = format_capture_state(&state);
         ui.colored_label(status_color, format!("État : {status_txt}"));
     }
-    if let Some(stats) = capture_manager.stats_for(sel_id)
+    if let Some(stats) = capture_snapshot.stats_for(sel_id)
         && stats.width > 0
         && stats.height > 0
     {
@@ -812,7 +812,7 @@ pub fn show_source_inspector(
 pub fn show_bottom_dock(
     ui: &mut egui::Ui,
     project: &mut StudioProject,
-    capture_manager: &CaptureManager,
+    capture_snapshot: &CaptureSnapshot,
     audio_manager: &AudioManager,
     telemetry: &SessionTelemetry,
     selected_item_id: &mut Option<SourceId>,
@@ -1029,7 +1029,7 @@ pub fn show_bottom_dock(
                                 item_id,
                                 false,
                                 &folders,
-                                capture_manager,
+                                capture_snapshot,
                                 selected_item_id,
                                 &mut action,
                             );
@@ -1056,7 +1056,7 @@ pub fn show_bottom_dock(
                                             child_id,
                                             true,
                                             &folders,
-                                            capture_manager,
+                                            capture_snapshot,
                                             selected_item_id,
                                             &mut action,
                                         );
@@ -1398,7 +1398,7 @@ fn render_source_tree_row(
     item_id: SourceId,
     indented: bool,
     folders: &[(SourceId, String)],
-    capture_manager: &CaptureManager,
+    capture_snapshot: &CaptureSnapshot,
     selected_item_id: &mut Option<SourceId>,
     action: &mut UiAction,
 ) {
@@ -1437,7 +1437,7 @@ fn render_source_tree_row(
             item.locked = !item.locked;
         }
         let is_group = matches!(item.kind, SourceKind::Group { .. });
-        if !is_group && let Some(cap_state) = capture_manager.state_for(item.id) {
+        if !is_group && let Some(cap_state) = capture_snapshot.state_for(item.id) {
             let (badge, color) = capture_badge(&cap_state);
             ui.colored_label(color, badge)
                 .on_hover_text(format_capture_state(&cap_state).0);
@@ -1493,7 +1493,7 @@ fn render_source_tree_row(
             }
         });
         if !is_group
-            && let Some(stats) = capture_manager.stats_for(item.id)
+            && let Some(stats) = capture_snapshot.stats_for(item.id)
             && stats.measured_fps > 0.0
         {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2305,16 +2305,44 @@ pub fn show_about_modal(ctx: &egui::Context, open: &mut bool, logo_tex: &egui::T
     }
 }
 
-/// Bottom-most telemetry status bar displaying compositor FPS, upload bitrate, Replay RAM, WebSocket, and encoder.
+/// Bottom-most telemetry status bar displaying compositor FPS, frame budget alert, upload bitrate, Replay RAM, WebSocket, and encoder.
 pub fn show_status_bar(
     ui: &mut egui::Ui,
-    compositor_fps: f32,
+    compositor_tel: &CompositorTelemetry,
     telemetry: &SessionTelemetry,
     hotkey_status: &HotkeyStatus,
     ws_status: &str,
 ) {
     ui.horizontal(|ui| {
-        ui.small(format!("Compositeur : {:.1} fps", compositor_fps));
+        let over_budget = compositor_tel.frame_budget_ms > 0.0
+            && compositor_tel.frame_time_ms > compositor_tel.frame_budget_ms;
+        let fps_tip = format!(
+            "Horloge GPU découplée : {:.2} ms / budget {:.2} ms (slots readback en vol : {})",
+            compositor_tel.frame_time_ms,
+            compositor_tel.frame_budget_ms,
+            compositor_tel.in_flight_readback_slots
+        );
+        if over_budget {
+            ui.colored_label(
+                egui::Color32::from_rgb(248, 113, 113),
+                format!(
+                    "⚠ Compositeur : {:.1} fps • {:.1}/{:.1} ms",
+                    compositor_tel.measured_fps,
+                    compositor_tel.frame_time_ms,
+                    compositor_tel.frame_budget_ms
+                ),
+            )
+            .on_hover_text(fps_tip);
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(52, 211, 153),
+                format!(
+                    "Compositeur : {:.1} fps • {:.1} ms",
+                    compositor_tel.measured_fps, compositor_tel.frame_time_ms
+                ),
+            )
+            .on_hover_text(fps_tip);
+        }
         ui.separator();
 
         let enc_text = telemetry
@@ -2381,7 +2409,24 @@ pub fn show_status_bar(
             ui.small(ws_status)
                 .on_hover_text("Serveur WebSocket de contrôle distant (JSON)");
             ui.separator();
-            ui.small(format!("Pertes : {}", telemetry.dropped_frames));
+            let total_drops = compositor_tel
+                .compositor_dropped_frames
+                .saturating_add(telemetry.dropped_frames);
+            let drop_tip = format!(
+                "Compositeur : {} | Readback : {} | Encodeur : {}",
+                compositor_tel.compositor_dropped_frames,
+                compositor_tel.readback_drops,
+                telemetry.dropped_frames
+            );
+            if total_drops > 0 {
+                ui.colored_label(
+                    egui::Color32::from_rgb(251, 191, 36),
+                    format!("Pertes : {total_drops}"),
+                )
+                .on_hover_text(drop_tip);
+            } else {
+                ui.small("Pertes : 0").on_hover_text(drop_tip);
+            }
         });
     });
 }

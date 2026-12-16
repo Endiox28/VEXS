@@ -11,7 +11,7 @@ use vexs_platform::{
     create_audio_ring_buffer,
 };
 
-use crate::media_manager::MediaManager;
+use crate::render_worker::RenderWorker;
 
 /// Owns the real-time [`AudioMixerEngine`] and synchronizes project tracks lock-free.
 pub struct AudioManager {
@@ -35,7 +35,7 @@ impl AudioManager {
     pub fn sync_channels(
         &mut self,
         audio_cfg: &AudioMixerConfig,
-        media_manager: &mut MediaManager,
+        render_worker: &RenderWorker,
     ) -> Option<String> {
         let mut first_error = None;
         let desired_ids: HashSet<AudioChannelId> =
@@ -61,7 +61,8 @@ impl AudioManager {
             }
 
             if let AudioSourceKind::MediaSource { source_id } = &ch.source_kind {
-                if let Some(media_audio) = media_manager.take_audio_source(*source_id, &ch.name)
+                if let Some(media_audio) =
+                    render_worker.take_media_audio_source(*source_id, &ch.name)
                     && let Err(err) = self.engine.add_track(ch, Box::new(media_audio))
                 {
                     warn!(track = %ch.name, error = %err, "failed to attach media audio track");

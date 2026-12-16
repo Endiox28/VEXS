@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 
 use eframe::egui;
-use vexs_compositor::Compositor;
 use vexs_core::{
     CanvasConfig, CanvasRect, CropRect, Scene, SceneId, SourceId, SourceKind, StudioProject,
 };
+
+use crate::render_worker::SourceSizeLookup;
 
 /// Size of interactive resize handles in screen points.
 const HANDLE_SIZE: f32 = 10.0;
@@ -309,7 +310,7 @@ pub fn show_canvas_preview(
     ui: &mut egui::Ui,
     canvas: &CanvasConfig,
     scene: &mut Scene,
-    compositor: &Compositor,
+    size_lookup: &SourceSizeLookup,
     canvas_texture_id: egui::TextureId,
     selected_item_id: &mut Option<SourceId>,
     drag_state: &mut Option<CanvasDragState>,
@@ -343,7 +344,7 @@ pub fn show_canvas_preview(
     let natural_sizes: Vec<(SourceId, [f32; 2])> = scene
         .items
         .iter()
-        .map(|item| (item.id, compositor.item_natural_size(item)))
+        .map(|item| (item.id, size_lookup.item_natural_size(item)))
         .collect();
 
     let natural_for = |id: SourceId| -> [f32; 2] {

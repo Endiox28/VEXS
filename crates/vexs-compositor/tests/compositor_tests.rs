@@ -205,3 +205,25 @@ fn video_filters_populate_draw_uniforms() {
     assert!((u.color_corr[0] - 0.15).abs() < 1e-5);
     assert!((u.color_corr[1] - 1.25).abs() < 1e-5);
 }
+
+#[test]
+fn yuv_buffer_layout_aligns_planes_for_nv12_and_yuv420p() {
+    use vexs_compositor::{ReadbackPixelFormat, yuv_buffer_layout};
+
+    let yuv = yuv_buffer_layout(1920, 1080, ReadbackPixelFormat::Yuv420p);
+    assert_eq!(yuv.width, 1920);
+    assert_eq!(yuv.height, 1080);
+    assert_eq!(yuv.chroma_offset, 1920 * 1080);
+    assert_eq!(yuv.v_offset, 1920 * 1080 + 960 * 540);
+    assert_eq!(yuv.total_bytes, 1920 * 1080 * 3 / 2);
+
+    let nv12 = yuv_buffer_layout(1920, 1080, ReadbackPixelFormat::Nv12);
+    assert_eq!(nv12.chroma_offset, 1920 * 1080);
+    assert_eq!(nv12.total_bytes, 1920 * 1080 * 3 / 2);
+
+    // Odd dimensions clamp cleanly down to even 4:2:0 geometry.
+    let odd = yuv_buffer_layout(1281, 721, ReadbackPixelFormat::Nv12);
+    assert_eq!(odd.width, 1280);
+    assert_eq!(odd.height, 720);
+    assert_eq!(odd.total_bytes, 1280 * 720 * 3 / 2);
+}

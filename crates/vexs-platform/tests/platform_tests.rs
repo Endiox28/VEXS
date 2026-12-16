@@ -34,12 +34,18 @@ fn mailbox_keeps_only_latest_frame_and_recycles_buffers() {
 
     let latest = mailbox.try_take();
     assert!(latest.is_some());
-    if let Some(frame) = latest {
+    if let Some(mut frame) = latest {
         assert_eq!(frame.timestamp_ns, 200);
         assert_eq!(frame.format, PixelFormat::Rgba8);
+        frame.data[0] = 0xAB;
         mailbox.recycle(frame.data);
     }
     assert!(mailbox.try_take().is_none());
+
+    // Steady-state buffer reuse preserves buffer length without redundant memset(0).
+    let reused = mailbox.take_scratch(16);
+    assert_eq!(reused.len(), 16);
+    assert_eq!(reused[0], 0xAB);
 }
 
 #[test]

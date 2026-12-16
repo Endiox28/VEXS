@@ -8,6 +8,7 @@ mod hotkeys;
 mod logo;
 mod media_manager;
 mod panels;
+mod render_worker;
 mod websocket;
 
 use anyhow::Result;

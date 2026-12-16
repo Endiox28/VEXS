@@ -234,6 +234,7 @@ struct StreamUserData {
     start_instant: Instant,
     fps_window_start: Instant,
     fps_window_frames: u32,
+    backing_reported: Option<spa::buffer::DataType>,
 }
 
 fn run_screencast_worker(
@@ -297,6 +298,7 @@ fn run_screencast_worker(
         start_instant: Instant::now(),
         fps_window_start: Instant::now(),
         fps_window_frames: 0,
+        backing_reported: None,
     };
 
     let _listener = stream
@@ -371,9 +373,25 @@ fn run_screencast_worker(
                 return;
             }
 
+            let data_type = pw_data.type_();
             let Some(mapped) = pw_data.data() else {
                 return;
             };
+            if data.backing_reported != Some(data_type) {
+                data.backing_reported = Some(data_type);
+                let kind_label = match data_type {
+                    spa::buffer::DataType::DmaBuf => "DMA-BUF",
+                    spa::buffer::DataType::MemFd => "MemFd",
+                    spa::buffer::DataType::MemPtr => "MemPtr",
+                    _ => "Raw",
+                };
+                data.stats.set_stream_format(
+                    width,
+                    height,
+                    format!("{:?} ({kind_label})", data.format.format()),
+                );
+                info!(?data_type, "PipeWire screencast buffer backing active");
+            }
             let end = offset.saturating_add(size);
             if end > mapped.len() {
                 return;

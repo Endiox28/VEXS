@@ -5,9 +5,9 @@ use std::time::Duration;
 use ringbuf::traits::Producer;
 use vexs_core::{SourceId, StreamProtocol, VideoEncoderPreference};
 use vexs_encoder::{
-    BufferedPacket, EncodedVideoInput, OutputSession, OutputSessionConfig, RecordingHandle,
-    RecordingJobConfig, ReplayPacketBuffer, Result, build_stream_target, probe_encoders,
-    probe_media_duration_secs, redacted_server_label, trim_media_lossless,
+    BufferedPacket, EncodedVideoFormat, EncodedVideoInput, OutputSession, OutputSessionConfig,
+    RecordingHandle, RecordingJobConfig, ReplayPacketBuffer, Result, build_stream_target,
+    probe_encoders, probe_media_duration_secs, redacted_server_label, trim_media_lossless,
 };
 use vexs_platform::create_audio_ring_buffer;
 
@@ -55,12 +55,12 @@ fn records_synchronized_video_and_audio_mkv() -> Result<()> {
             px[2] = 200;
             px[3] = 255;
         }
-        let pushed = handle.try_push_video_frame(EncodedVideoInput {
-            width: 320,
-            height: 240,
-            timestamp_ns: frame_idx * 33_333_333,
+        let pushed = handle.try_push_video_frame(EncodedVideoInput::rgba(
+            320,
+            240,
+            frame_idx * 33_333_333,
             rgba,
-        });
+        ));
         assert!(pushed);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -162,12 +162,8 @@ fn replay_buffer_prunes_to_keyframe_and_writes_valid_mkv() -> Result<()> {
 
     for idx in 0..20u64 {
         let rgba = vec![128u8; 320 * 240 * 4];
-        let _ = session.try_push_video_frame(EncodedVideoInput {
-            width: 320,
-            height: 240,
-            timestamp_ns: idx * 33_333_333,
-            rgba,
-        });
+        let _ =
+            session.try_push_video_frame(EncodedVideoInput::rgba(320, 240, idx * 33_333_333, rgba));
         std::thread::sleep(Duration::from_millis(8));
     }
 
@@ -228,12 +224,12 @@ fn chapter_markers_and_lossless_trim_work_on_mkv() -> Result<()> {
 
     let frame = vec![128u8; 128 * 72 * 4];
     for idx in 0..18u64 {
-        let _ = session.try_push_video_frame(EncodedVideoInput {
-            width: 128,
-            height: 72,
-            timestamp_ns: idx * 66_666_666,
-            rgba: frame.clone(),
-        });
+        let _ = session.try_push_video_frame(EncodedVideoInput::rgba(
+            128,
+            72,
+            idx * 66_666_666,
+            frame.clone(),
+        ));
         if idx == 9 {
             let ch2 = session.add_chapter_marker("Moment clé")?;
             assert_eq!(ch2.id, 2);
@@ -260,5 +256,69 @@ fn chapter_markers_and_lossless_trim_work_on_mkv() -> Result<()> {
 
     let _ = std::fs::remove_file(&rec_path);
     let _ = std::fs::remove_file(&trimmed_path);
+    Ok(())
+}
+
+#[test]
+fn direct_yuv420p_and_buffer_recycling_work_without_swscale() -> Result<()> {
+    let out_path = std::env::temp_dir().join(format!("vexs_yuv_direct_{}.mkv", SourceId::new()));
+    let (mut audio_prod, audio_cons) = create_audio_ring_buffer(48_000 * 2);
+    let pcm = vec![0.0_f32; 48_000];
+    let _ = audio_prod.push_slice(&pcm);
+
+    let session = OutputSession::start(
+        OutputSessionConfig {
+            width: 128,
+            height: 72,
+            fps_num: 30,
+            fps_den: 1,
+            video_bitrate_kbps: 600,
+            audio_bitrate_kbps: 96,
+            encoder_preference: VideoEncoderPreference::SoftwareX264,
+        },
+        audio_cons,
+    )?;
+    let sink = session.video_sink();
+    assert!(sink.is_some());
+    let Some(sink) = sink else {
+        return Ok(());
+    };
+    session.start_recording(out_path.clone(), 96, Vec::new())?;
+
+    let yuv_len = 128 * 72 * 3 / 2;
+    let mut recycled_count = 0usize;
+    for idx in 0..8u64 {
+        let mut yuv = sink
+            .try_recv_recycled_buffer()
+            .unwrap_or_else(|| vec![128u8; yuv_len]);
+        if yuv.len() != yuv_len {
+            yuv.resize(yuv_len, 128);
+        }
+        let pushed = sink.try_push_video_frame(EncodedVideoInput {
+            width: 128,
+            height: 72,
+            timestamp_ns: idx * 33_333_333,
+            format: EncodedVideoFormat::Yuv420p,
+            data: yuv,
+        });
+        assert!(pushed);
+        std::thread::sleep(Duration::from_millis(12));
+        while sink.try_recv_recycled_buffer().is_some() {
+            recycled_count += 1;
+        }
+    }
+
+    session.stop_recording()?;
+    while sink.try_recv_recycled_buffer().is_some() {
+        recycled_count += 1;
+    }
+    assert!(recycled_count > 0);
+    let ictx = ffmpeg_next::format::input(&out_path)?;
+    assert!(
+        ictx.streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .is_some()
+    );
+    let _ = std::fs::remove_file(&out_path);
     Ok(())
 }

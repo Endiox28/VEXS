@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::sample::{Sample, Type as SampleType};
-use ffmpeg_next::software::scaling::{Context as SwsContext, Flags as SwsFlags};
+use ffmpeg_next::software::scaling::Context as SwsContext;
 use ffmpeg_next::{ChannelLayout, Dictionary, Packet, Rational, codec, encoder, format, frame};
 use tracing::{info, warn};
 use vexs_audio::{SAMPLE_RATE_HZ, STEREO_CHANNELS};
@@ -18,7 +18,7 @@ use vexs_platform::{AudioRingConsumer, drain_ring_samples};
 
 use crate::error::{EncoderError, Result};
 use crate::probe::{ActiveVideoEncoder, candidate_order, ensure_ffmpeg_init};
-use crate::recorder::EncodedVideoInput;
+use crate::recorder::{EncodedVideoFormat, EncodedVideoInput, populate_yuv_video_frame};
 use crate::replay::{BufferedPacket, ReplayPacketBuffer};
 use crate::stream::{build_stream_target, redacted_server_label};
 
@@ -149,9 +149,49 @@ enum SessionCommand {
     Shutdown,
 }
 
+/// Cloneable lock-free video submission & buffer-recycling bridge for the decoupled render thread.
+#[derive(Clone)]
+pub struct OutputVideoSink {
+    video_tx: mpsc::SyncSender<EncodedVideoInput>,
+    recycle_rx: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
+    active_encoder: ActiveVideoEncoder,
+    telemetry: Arc<AtomicTelemetry>,
+}
+
+impl OutputVideoSink {
+    /// Returns the preferred GPU-converted pixel format for the active encoder backend.
+    #[must_use]
+    pub const fn preferred_format(&self) -> EncodedVideoFormat {
+        match self.active_encoder {
+            ActiveVideoEncoder::Nvenc | ActiveVideoEncoder::Vaapi => EncodedVideoFormat::Nv12,
+            ActiveVideoEncoder::SoftwareX264 => EncodedVideoFormat::Yuv420p,
+        }
+    }
+
+    /// Submits a frame without blocking; drops on back-pressure without stalling the render clock.
+    #[must_use]
+    pub fn try_push_video_frame(&self, frame: EncodedVideoInput) -> bool {
+        if self.video_tx.try_send(frame).is_ok() {
+            true
+        } else {
+            self.telemetry
+                .dropped_frames
+                .fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Returns a consumed frame buffer back to the GPU readback staging pool for reuse.
+    #[must_use]
+    pub fn try_recv_recycled_buffer(&self) -> Option<Vec<u8>> {
+        self.recycle_rx.try_lock().ok()?.try_recv().ok()
+    }
+}
+
 /// Shared single-encode session supporting simultaneous Recording, Streaming, and Replay Buffer.
 pub struct OutputSession {
     video_tx: Option<mpsc::SyncSender<EncodedVideoInput>>,
+    recycle_rx: Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
     cmd_tx: Option<mpsc::Sender<SessionCommand>>,
     stop_flag: Arc<AtomicBool>,
     active_encoder: ActiveVideoEncoder,
@@ -178,6 +218,7 @@ impl OutputSession {
         norm.height = even_h;
 
         let (video_tx, video_rx) = mpsc::sync_channel::<EncodedVideoInput>(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(8);
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>();
         let (startup_tx, startup_rx) = mpsc::sync_channel::<Result<ActiveVideoEncoder>>(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -192,6 +233,7 @@ impl OutputSession {
                 run_session_worker(
                     norm,
                     video_rx,
+                    recycle_tx,
                     cmd_rx,
                     audio_mix_cons,
                     startup_tx,
@@ -218,11 +260,24 @@ impl OutputSession {
 
         Ok(Self {
             video_tx: Some(video_tx),
+            recycle_rx: Arc::new(Mutex::new(recycle_rx)),
             cmd_tx: Some(cmd_tx),
             stop_flag,
             active_encoder,
             telemetry,
             worker: Some(worker),
+        })
+    }
+
+    /// Returns a cloneable video submission + buffer recycling bridge for the render thread.
+    #[must_use]
+    pub fn video_sink(&self) -> Option<OutputVideoSink> {
+        let tx = self.video_tx.as_ref()?.clone();
+        Some(OutputVideoSink {
+            video_tx: tx,
+            recycle_rx: Arc::clone(&self.recycle_rx),
+            active_encoder: self.active_encoder,
+            telemetry: Arc::clone(&self.telemetry),
         })
     }
 
@@ -815,9 +870,11 @@ fn open_shared_encoders(
     Err(EncoderError::NoVideoEncoder(last_err))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_session_worker(
     config: OutputSessionConfig,
     video_rx: mpsc::Receiver<EncodedVideoInput>,
+    recycle_tx: mpsc::SyncSender<Vec<u8>>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     audio_mix_cons: AudioRingConsumer,
     startup_tx: mpsc::SyncSender<Result<ActiveVideoEncoder>>,
@@ -840,6 +897,7 @@ fn run_session_worker(
     let mut replay_buffer: Option<ReplayPacketBuffer> = None;
 
     let mut sws_ctx: Option<(u32, u32, SwsContext)> = None;
+    let mut rgba_scratch: Option<frame::Video> = None;
     let mut yuv_frame = frame::Video::new(shared.video_pix_fmt, config.width, config.height);
     let mut last_video_pts: i64 = -1;
     let mut fps_win_start = Instant::now();
@@ -1051,14 +1109,17 @@ fn run_session_worker(
         // 3. Receive and encode next video frame (or update telemetry on timeout).
         match video_rx.recv_timeout(Duration::from_millis(8)) {
             Ok(input) => {
-                match encode_shared_video(
+                let encode_res = encode_shared_video(
                     &mut shared,
                     &mut sws_ctx,
+                    &mut rgba_scratch,
                     &mut yuv_frame,
                     &config,
                     &input,
                     &mut last_video_pts,
-                ) {
+                );
+                let _ = recycle_tx.try_send(input.data);
+                match encode_res {
                     Ok(vpkt_list) => {
                         for vpkt in &vpkt_list {
                             fanout_video_packet(
@@ -1217,53 +1278,23 @@ fn update_sink_telemetry(
 fn encode_shared_video(
     shared: &mut SharedEncoders,
     sws_ctx: &mut Option<(u32, u32, SwsContext)>,
+    rgba_scratch: &mut Option<frame::Video>,
     yuv_frame: &mut frame::Video,
     config: &OutputSessionConfig,
     input: &EncodedVideoInput,
     last_video_pts: &mut i64,
 ) -> Result<Vec<BufferedPacket>> {
     let mut out = Vec::new();
-    if input.width == 0 || input.height == 0 {
+    if !populate_yuv_video_frame(
+        input,
+        shared.video_pix_fmt,
+        config.width,
+        config.height,
+        sws_ctx,
+        rgba_scratch,
+        yuv_frame,
+    )? {
         return Ok(out);
-    }
-    let expected = (input.width as usize)
-        .saturating_mul(input.height as usize)
-        .saturating_mul(4);
-    if input.rgba.len() < expected {
-        return Ok(out);
-    }
-
-    let needs_sws = sws_ctx
-        .as_ref()
-        .is_none_or(|(w, h, _)| *w != input.width || *h != input.height);
-    if needs_sws {
-        let ctx = SwsContext::get(
-            ffmpeg::format::Pixel::RGBA,
-            input.width,
-            input.height,
-            shared.video_pix_fmt,
-            config.width,
-            config.height,
-            SwsFlags::BILINEAR,
-        )?;
-        *sws_ctx = Some((input.width, input.height, ctx));
-    }
-
-    let mut src_frame = frame::Video::new(ffmpeg::format::Pixel::RGBA, input.width, input.height);
-    let src_row_bytes = (input.width as usize) * 4;
-    let dst_stride = src_frame.stride(0);
-    let dst_data = src_frame.data_mut(0);
-    for row in 0..input.height as usize {
-        let s_off = row * src_row_bytes;
-        let d_off = row * dst_stride;
-        if d_off + src_row_bytes <= dst_data.len() && s_off + src_row_bytes <= input.rgba.len() {
-            dst_data[d_off..d_off + src_row_bytes]
-                .copy_from_slice(&input.rgba[s_off..s_off + src_row_bytes]);
-        }
-    }
-
-    if let Some((_, _, ctx)) = sws_ctx.as_mut() {
-        ctx.run(&src_frame, yuv_frame)?;
     }
 
     let raw_pts = ((u128::from(input.timestamp_ns) * 90_000) / 1_000_000_000) as i64;
