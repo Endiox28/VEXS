@@ -12,7 +12,7 @@
 
 # Local runtime session state
 session.toml
-mantis_project.toml
+rbs_project.toml
 
 # OS & editor files
 .DS_Store

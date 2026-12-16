@@ -2651,98 +2651,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "mantis-audio"
-version = "0.1.0"
-dependencies = [
- "mantis-core",
- "mantis-platform",
- "nnnoiseless",
- "ringbuf",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "mantis-compositor"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "epaint_default_fonts",
- "image",
- "mantis-core",
- "mantis-platform",
- "thiserror 2.0.21",
- "tracing",
- "wgpu",
-]
-
-[[package]]
-name = "mantis-core"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "serde",
- "thiserror 2.0.21",
- "toml 0.8.2",
- "uuid",
-]
-
-[[package]]
-name = "mantis-encoder"
-version = "0.1.0"
-dependencies = [
- "ffmpeg-next",
- "mantis-audio",
- "mantis-core",
- "mantis-platform",
- "ringbuf",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "mantis-platform"
-version = "0.1.0"
-dependencies = [
- "ashpd",
- "gtk",
- "nokhwa",
- "pipewire",
- "pollster 0.4.0",
- "ringbuf",
- "thiserror 2.0.21",
- "tracing",
- "tray-icon",
-]
-
-[[package]]
-name = "mantis-ui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "egui-wgpu",
- "futures-util",
- "global-hotkey",
- "image",
- "mantis-audio",
- "mantis-compositor",
- "mantis-core",
- "mantis-encoder",
- "mantis-platform",
- "rfd",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "wgpu",
-]
-
-[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3947,6 +3855,98 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+]
+
+[[package]]
+name = "rbs-audio"
+version = "0.1.0"
+dependencies = [
+ "nnnoiseless",
+ "rbs-core",
+ "rbs-platform",
+ "ringbuf",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "rbs-compositor"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bytemuck",
+ "epaint_default_fonts",
+ "image",
+ "rbs-core",
+ "rbs-platform",
+ "thiserror 2.0.21",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "rbs-core"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.2",
+ "uuid",
+]
+
+[[package]]
+name = "rbs-encoder"
+version = "0.1.0"
+dependencies = [
+ "ffmpeg-next",
+ "rbs-audio",
+ "rbs-core",
+ "rbs-platform",
+ "ringbuf",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "rbs-platform"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "gtk",
+ "nokhwa",
+ "pipewire",
+ "pollster 0.4.0",
+ "ringbuf",
+ "thiserror 2.0.21",
+ "tracing",
+ "tray-icon",
+]
+
+[[package]]
+name = "rbs-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "futures-util",
+ "global-hotkey",
+ "image",
+ "rbs-audio",
+ "rbs-compositor",
+ "rbs-core",
+ "rbs-encoder",
+ "rbs-platform",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "wgpu",
 ]
 
 [[package]]

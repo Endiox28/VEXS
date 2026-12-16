@@ -53,3 +53,6 @@ jobs:
 
       - name: Run workspace test suite
         run: cargo test --workspace
+
+      - name: Build RBS studio binary
+        run: cargo build -p rbs-ui --bin rbs
