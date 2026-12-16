@@ -188,7 +188,7 @@ pub fn show_top_bar(
 ) -> UiAction {
     let mut action = UiAction::None;
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let logo_resp = ui
             .add(
                 egui::Image::new(egui::load::SizedTexture::new(
@@ -287,75 +287,92 @@ pub fn show_top_bar(
                 });
         }
 
-        let is_simple = project.ui_mode == UiMode::Simple;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !is_simple {
-                ui.toggle_value(show_inspector, "Inspecteur");
-                let mut mode_flag = studio_mode;
-                if ui
-                    .toggle_value(&mut mode_flag, "Mode Studio")
-                    .on_hover_text("Afficher Aperçu (Preview) et Programme (Live) côte à côte")
-                    .clicked()
-                {
-                    action = UiAction::ToggleStudioMode;
-                }
-            }
-            let mut mv_flag = multiview_open;
-            if ui
-                .toggle_value(&mut mv_flag, "Multiview")
-                .on_hover_text("Grille de vignettes temps réel pour changer de scène en 1 clic")
-                .clicked()
-            {
-                action = UiAction::ToggleMultiview;
-            }
-            let ui_mode_btn = if is_simple {
-                egui::Button::new("Mode : Simple").fill(egui::Color32::from_rgb(20, 83, 45))
-            } else {
-                egui::Button::new("Mode : Avancé")
-            };
-            if ui
-                .add(ui_mode_btn)
-                .on_hover_text(
-                    "Basculer entre l'interface épurée (Simple) et les contrôles complets (Avancé)",
-                )
-                .clicked()
-            {
-                action = UiAction::ToggleUiMode;
-            }
-            if !is_simple && ui.button("Paramètres").clicked() {
-                action = UiAction::OpenSettings;
-            }
-            if !is_simple
-                && ui
-                    .button("⚡ Macros")
-                    .on_hover_text("Automatisations de scènes, raccourcis et séquences d'actions")
-                    .clicked()
-            {
-                action = UiAction::OpenMacros;
-            }
-            if ui
-                .button("À propos")
-                .on_hover_text("Version, licence et dépôt VEXS (Video Engine & eXchange Studio)")
-                .clicked()
-            {
-                action = UiAction::OpenAbout;
-            }
-            if ui.button("Ouvrir (.toml)").clicked() {
-                action = UiAction::LoadProjectDialog;
-            }
-            if ui.button("Enregistrer (.toml)").clicked() {
-                action = UiAction::SaveProjectDialog;
-            }
+        ui.separator();
 
-            if let Some((msg, is_error)) = status_message {
-                let color = if *is_error {
-                    egui::Color32::from_rgb(248, 113, 113)
-                } else {
-                    egui::Color32::from_rgb(74, 222, 128)
-                };
-                ui.colored_label(color, msg);
+        let is_simple = project.ui_mode == UiMode::Simple;
+        if ui.button("Enregistrer (.toml)").clicked() {
+            action = UiAction::SaveProjectDialog;
+        }
+        if ui.button("Ouvrir (.toml)").clicked() {
+            action = UiAction::LoadProjectDialog;
+        }
+        if ui
+            .button("À propos")
+            .on_hover_text("Version, licence et dépôt VEXS (Video Engine & eXchange Studio)")
+            .clicked()
+        {
+            action = UiAction::OpenAbout;
+        }
+        if !is_simple
+            && ui
+                .button("⚡ Macros")
+                .on_hover_text("Automatisations de scènes, raccourcis et séquences d'actions")
+                .clicked()
+        {
+            action = UiAction::OpenMacros;
+        }
+        if !is_simple && ui.button("Paramètres").clicked() {
+            action = UiAction::OpenSettings;
+        }
+        let ui_mode_btn = if is_simple {
+            egui::Button::new("Mode : Simple").fill(egui::Color32::from_rgb(20, 83, 45))
+        } else {
+            egui::Button::new("Mode : Avancé")
+        };
+        if ui
+            .add(ui_mode_btn)
+            .on_hover_text(
+                "Basculer entre l'interface épurée (Simple) et les contrôles complets (Avancé)",
+            )
+            .clicked()
+        {
+            action = UiAction::ToggleUiMode;
+        }
+        let mut mv_flag = multiview_open;
+        if ui
+            .toggle_value(&mut mv_flag, "Multiview")
+            .on_hover_text("Grille de vignettes temps réel pour changer de scène en 1 clic")
+            .clicked()
+        {
+            action = UiAction::ToggleMultiview;
+        }
+        if !is_simple {
+            let mut mode_flag = studio_mode;
+            if ui
+                .toggle_value(&mut mode_flag, "Mode Studio")
+                .on_hover_text("Afficher Aperçu (Preview) et Programme (Live) côte à côte")
+                .clicked()
+            {
+                action = UiAction::ToggleStudioMode;
             }
-        });
+            ui.toggle_value(show_inspector, "Inspecteur");
+        }
+
+        if let Some((msg, is_error)) = status_message {
+            ui.separator();
+            let (fg, bg, stroke) = if *is_error {
+                (
+                    egui::Color32::from_rgb(254, 202, 202),
+                    egui::Color32::from_rgb(69, 18, 24),
+                    egui::Color32::from_rgb(185, 28, 28),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(134, 239, 172),
+                    egui::Color32::from_rgb(16, 56, 36),
+                    egui::Color32::from_rgb(22, 163, 74),
+                )
+            };
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(egui::Stroke::new(1.0, stroke))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(msg).color(fg)).truncate())
+                        .on_hover_text(msg);
+                });
+        }
     });
 
     action
@@ -2439,7 +2456,7 @@ pub fn show_status_bar(
     hotkey_status: &HotkeyStatus,
     ws_status: &str,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let over_budget = compositor_tel.frame_budget_ms > 0.0
             && compositor_tel.frame_time_ms > compositor_tel.frame_budget_ms;
         let fps_tip = format!(
@@ -2519,40 +2536,41 @@ pub fn show_status_bar(
         } else {
             ui.small("Replay : Inactif");
         }
+        ui.separator();
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (hk_label, hk_tip) = match hotkey_status {
-                HotkeyStatus::GlobalActive(s) => (
-                    format!("Raccourci : {s} (Global)"),
-                    "Raccourci global système actif",
-                ),
-                HotkeyStatus::LocalFallback { shortcut, reason } => {
-                    (format!("Raccourci : {shortcut} (Fenêtre)"), reason.as_str())
-                }
-            };
-            ui.small(hk_label).on_hover_text(hk_tip);
-            ui.separator();
-            ui.small(ws_status)
-                .on_hover_text("Serveur WebSocket de contrôle distant (JSON)");
-            ui.separator();
-            let total_drops = compositor_tel
-                .compositor_dropped_frames
-                .saturating_add(telemetry.dropped_frames);
-            let drop_tip = format!(
-                "Compositeur : {} | Readback : {} | Encodeur : {}",
-                compositor_tel.compositor_dropped_frames,
-                compositor_tel.readback_drops,
-                telemetry.dropped_frames
-            );
-            if total_drops > 0 {
-                ui.colored_label(
-                    egui::Color32::from_rgb(251, 191, 36),
-                    format!("Pertes : {total_drops}"),
-                )
-                .on_hover_text(drop_tip);
-            } else {
-                ui.small("Pertes : 0").on_hover_text(drop_tip);
+        let total_drops = compositor_tel
+            .compositor_dropped_frames
+            .saturating_add(telemetry.dropped_frames);
+        let drop_tip = format!(
+            "Compositeur : {} | Readback : {} | Encodeur : {}",
+            compositor_tel.compositor_dropped_frames,
+            compositor_tel.readback_drops,
+            telemetry.dropped_frames
+        );
+        if total_drops > 0 {
+            ui.colored_label(
+                egui::Color32::from_rgb(251, 191, 36),
+                format!("Pertes : {total_drops}"),
+            )
+            .on_hover_text(drop_tip);
+        } else {
+            ui.small("Pertes : 0").on_hover_text(drop_tip);
+        }
+        ui.separator();
+
+        ui.small(ws_status)
+            .on_hover_text("Serveur WebSocket de contrôle distant (JSON)");
+        ui.separator();
+
+        let (hk_label, hk_tip) = match hotkey_status {
+            HotkeyStatus::GlobalActive(s) => (
+                format!("Raccourci : {s} (Global)"),
+                "Raccourci global système actif",
+            ),
+            HotkeyStatus::LocalFallback { shortcut, reason } => {
+                (format!("Raccourci : {shortcut} (Fenêtre)"), reason.as_str())
             }
-        });
+        };
+        ui.small(hk_label).on_hover_text(hk_tip);
     });
 }
