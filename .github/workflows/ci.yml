@@ -82,9 +82,24 @@ jobs:
 
       - name: Download pre-built FFmpeg shared libraries (win64)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
-          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\ffmpeg.zip"
+          $headers = @{ "User-Agent" = "VEXS-CI" }
+          if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=1" -Headers $headers
+          $asset = $rel[0].assets | Where-Object { $_.name -like "*-win64-gpl-shared-9.1.zip" } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $rel[0].assets | Where-Object { $_.name -like "*-win64-gpl-shared-8.1.zip" } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            $asset = $rel[0].assets | Where-Object { $_.name -like "*-win64-gpl-shared*.zip" } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            throw "No win64-gpl-shared FFmpeg asset found in FFmpeg-Builds releases"
+          }
+          Write-Host "Downloading FFmpeg archive: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:TEMP\ffmpeg.zip"
           Expand-Archive -Path "$env:TEMP\ffmpeg.zip" -DestinationPath "C:\ffmpeg_tmp" -Force
           $inner = Get-ChildItem -Path "C:\ffmpeg_tmp" | Select-Object -First 1 -ExpandProperty FullName
           Move-Item -Path $inner -Destination "C:\ffmpeg" -Force

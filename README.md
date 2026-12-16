@@ -82,7 +82,7 @@ sudo dnf install -y \
 ### Windows 11 (MSVC)
 
 1. Install **Visual Studio Build Tools 2022** (*Desktop development with C++* + Windows 11 SDK) and **LLVM / Clang** (`winget install LLVM.LLVM` or `choco install llvm`).
-2. Extract a shared FFmpeg 7.x build (e.g. `ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip` from BtbN/FFmpeg-Builds) to `C:\ffmpeg` and set:
+2. Extract a shared FFmpeg 8.1/9.1 build (e.g. `ffmpeg-n9.1-*-win64-gpl-shared-9.1.zip` from FFmpeg-Builds) to `C:\ffmpeg` and set:
 
 ```powershell
 $env:FFMPEG_DIR = "C:\ffmpeg"
