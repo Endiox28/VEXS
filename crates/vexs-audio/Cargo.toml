@@ -1,0 +1,20 @@
+[package]
+name = "vexs-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Real-time lock-free audio mixing and DSP chain (gain, noise gate, soft limiter, Peak/RMS meters) for VEXS."
+
+[lints]
+workspace = true
+
+[dependencies]
+vexs-core.workspace = true
+vexs-platform.workspace = true
+nnnoiseless.workspace = true
+ringbuf.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

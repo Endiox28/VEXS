@@ -3858,98 +3858,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rbs-audio"
-version = "0.1.0"
-dependencies = [
- "nnnoiseless",
- "rbs-core",
- "rbs-platform",
- "ringbuf",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "rbs-compositor"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "bytemuck",
- "epaint_default_fonts",
- "image",
- "rbs-core",
- "rbs-platform",
- "thiserror 2.0.21",
- "tracing",
- "wgpu",
-]
-
-[[package]]
-name = "rbs-core"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "serde",
- "thiserror 2.0.21",
- "toml 0.8.2",
- "uuid",
-]
-
-[[package]]
-name = "rbs-encoder"
-version = "0.1.0"
-dependencies = [
- "ffmpeg-next",
- "rbs-audio",
- "rbs-core",
- "rbs-platform",
- "ringbuf",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "rbs-platform"
-version = "0.1.0"
-dependencies = [
- "ashpd",
- "gtk",
- "nokhwa",
- "pipewire",
- "pollster 0.4.0",
- "ringbuf",
- "thiserror 2.0.21",
- "tracing",
- "tray-icon",
-]
-
-[[package]]
-name = "rbs-ui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "egui-wgpu",
- "futures-util",
- "global-hotkey",
- "image",
- "rbs-audio",
- "rbs-compositor",
- "rbs-core",
- "rbs-encoder",
- "rbs-platform",
- "rfd",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "wgpu",
-]
-
-[[package]]
 name = "read-fonts"
 version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5103,6 +5011,98 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vexs-audio"
+version = "0.1.0"
+dependencies = [
+ "nnnoiseless",
+ "ringbuf",
+ "thiserror 2.0.21",
+ "tracing",
+ "vexs-core",
+ "vexs-platform",
+]
+
+[[package]]
+name = "vexs-compositor"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bytemuck",
+ "epaint_default_fonts",
+ "image",
+ "thiserror 2.0.21",
+ "tracing",
+ "vexs-core",
+ "vexs-platform",
+ "wgpu",
+]
+
+[[package]]
+name = "vexs-core"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.2",
+ "uuid",
+]
+
+[[package]]
+name = "vexs-encoder"
+version = "0.1.0"
+dependencies = [
+ "ffmpeg-next",
+ "ringbuf",
+ "thiserror 2.0.21",
+ "tracing",
+ "vexs-audio",
+ "vexs-core",
+ "vexs-platform",
+]
+
+[[package]]
+name = "vexs-platform"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "gtk",
+ "nokhwa",
+ "pipewire",
+ "pollster 0.4.0",
+ "ringbuf",
+ "thiserror 2.0.21",
+ "tracing",
+ "tray-icon",
+]
+
+[[package]]
+name = "vexs-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "futures-util",
+ "global-hotkey",
+ "image",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "vexs-audio",
+ "vexs-compositor",
+ "vexs-core",
+ "vexs-encoder",
+ "vexs-platform",
+ "wgpu",
+]
 
 [[package]]
 name = "walkdir"

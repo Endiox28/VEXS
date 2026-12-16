@@ -1,0 +1,21 @@
+[package]
+name = "vexs-encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Synchronized FFmpeg (ffmpeg-next) video/audio recording pipeline with GPU encoder probing and fallback for VEXS."
+
+[lints]
+workspace = true
+
+[dependencies]
+ffmpeg-next.workspace = true
+vexs-audio.workspace = true
+vexs-core.workspace = true
+vexs-platform.workspace = true
+ringbuf.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

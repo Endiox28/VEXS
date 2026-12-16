@@ -1,0 +1,19 @@
+[package]
+name = "vexs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Core data model, scenes, sources, 2D transforms, and TOML configuration for VEXS (Video Engine & eXchange Studio)."
+
+[lints]
+workspace = true
+
+[dependencies]
+dirs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+uuid.workspace = true

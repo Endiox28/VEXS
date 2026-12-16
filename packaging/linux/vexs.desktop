@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VEXS
+GenericName=Video Engine & eXchange Studio
+Comment=Ultra-fast open-source screen recording, GPU compositing, and live streaming studio in Rust
+Exec=vexs
+Icon=vexs
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=obs;stream;record;wayland;pipewire;screencast;rust;vexs;
+StartupNotify=true
+StartupWMClass=vexs

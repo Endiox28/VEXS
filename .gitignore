@@ -12,7 +12,7 @@
 
 # Local runtime session state
 session.toml
-rbs_project.toml
+vexs_project.toml
 
 # OS & editor files
 .DS_Store

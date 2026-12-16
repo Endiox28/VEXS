@@ -1,6 +1,6 @@
-# Contributing to RBS (Rust Broadcaster Software)
+# Contributing to VEXS (Video Engine & eXchange Studio)
 
-Thank you for your interest in contributing to **RBS**! Because RBS handles real-time video/audio streams and low-level GPU pipelines, every pull request must adhere strictly to the project's safety and performance rules.
+Thank you for your interest in contributing to **VEXS**! Because VEXS handles real-time video/audio streams and low-level GPU pipelines, every pull request must adhere strictly to the project's safety and performance rules.
 
 ---
 
@@ -11,14 +11,14 @@ Thank you for your interest in contributing to **RBS**! Because RBS handles real
 
 2. **Zero `unwrap()`, `expect()`, or `panic!()` in production & tests:**
    - Workspace Clippy denies `unwrap_used`, `expect_used`, `panic`, `todo`, and `unimplemented`.
-   - Use **`thiserror`** in library crates (`rbs-core`, `rbs-platform`, `rbs-compositor`, `rbs-audio`, `rbs-encoder`) to define explicit error enums.
-   - Use **`anyhow`** only in the final binary (`rbs-ui`).
+   - Use **`thiserror`** in library crates (`vexs-core`, `vexs-platform`, `vexs-compositor`, `vexs-audio`, `vexs-encoder`) to define explicit error enums.
+   - Use **`anyhow`** only in the final binary (`vexs-ui`).
 
 3. **Strict OS Platform Isolation:**
-   - All OS-specific crates (`ashpd`, `pipewire`, `nokhwa`, `gtk`, and future Windows/macOS backends) must live exclusively inside `crates/rbs-platform` behind the `VideoCaptureSource`, `AudioCaptureSource`, and `SystemTrayHandle` traits.
+   - All OS-specific crates (`ashpd`, `pipewire`, `nokhwa`, `gtk`, and future Windows/macOS backends) must live exclusively inside `crates/vexs-platform` behind the `VideoCaptureSource`, `AudioCaptureSource`, and `SystemTrayHandle` traits.
 
 4. **Real-Time Audio Determinism:**
-   - Never allocate memory (`Vec`, `String`, `Box`), lock a `Mutex`, or perform I/O inside `rbs-audio`'s real-time mixer loop or audio capture callbacks. Use `ringbuf` lock-free SPSC rings and `std::sync::atomic` types.
+   - Never allocate memory (`Vec`, `String`, `Box`), lock a `Mutex`, or perform I/O inside `vexs-audio`'s real-time mixer loop or audio capture callbacks. Use `ringbuf` lock-free SPSC rings and `std::sync::atomic` types.
 
 5. **Zero-Copy GPU Video Paths:**
    - Keep source frames on the GPU (`wgpu::Texture`) once uploaded, and reuse non-blocking staging buffers (`AsyncFrameReadback`) when extracting frames for FFmpeg encoding.
@@ -43,7 +43,7 @@ cargo test --workspace
 
 ## Pull Request Workflow
 
-1. Fork the repository at <https://github.com/Endiox28/RBS> and create a topic branch from `main`.
+1. Fork the repository at <https://github.com/Endiox28/VEXS> and create a topic branch from `main`.
 2. Keep changes incremental, focused, and free of placeholder `TODO` stubs.
 3. Verify the full checklist above passes cleanly.
 4. Open a pull request describing the motivation, architectural impact, and test coverage.

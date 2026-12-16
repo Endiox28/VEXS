@@ -1,20 +1,20 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/rbs-core",
-    "crates/rbs-platform",
-    "crates/rbs-compositor",
-    "crates/rbs-audio",
-    "crates/rbs-encoder",
-    "crates/rbs-ui",
+    "crates/vexs-core",
+    "crates/vexs-platform",
+    "crates/vexs-compositor",
+    "crates/vexs-audio",
+    "crates/vexs-encoder",
+    "crates/vexs-ui",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["RBS Contributors"]
-repository = "https://github.com/Endiox28/RBS"
+authors = ["VEXS Contributors"]
+repository = "https://github.com/Endiox28/VEXS"
 rust-version = "1.95"
 
 [workspace.lints.rust]
@@ -43,11 +43,11 @@ ffmpeg-next = "9.1.0"
 global-hotkey = "0.11.0"
 gtk = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-rbs-audio = { path = "crates/rbs-audio" }
-rbs-compositor = { path = "crates/rbs-compositor" }
-rbs-core = { path = "crates/rbs-core" }
-rbs-encoder = { path = "crates/rbs-encoder" }
-rbs-platform = { path = "crates/rbs-platform" }
+vexs-audio = { path = "crates/vexs-audio" }
+vexs-compositor = { path = "crates/vexs-compositor" }
+vexs-core = { path = "crates/vexs-core" }
+vexs-encoder = { path = "crates/vexs-encoder" }
+vexs-platform = { path = "crates/vexs-platform" }
 nnnoiseless = "0.5.2"
 nokhwa = { version = "0.10.11", features = ["input-v4l"] }
 pipewire = { version = "0.10.1", features = ["v0_3_44"] }
