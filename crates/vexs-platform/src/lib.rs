@@ -1,15 +1,19 @@
 //! OS-level capture abstraction layer for VEXS.
 //!
-//! All platform-specific crates (`ashpd`, `pipewire`, `nokhwa`) are strictly isolated
-//! behind [`VideoCaptureSource`] and [`AudioCaptureSource`].
+//! All platform-specific crates (`ashpd`, `pipewire`, `windows-capture`, `cpal`, `nokhwa`)
+//! are strictly isolated behind [`VideoCaptureSource`] and [`AudioCaptureSource`].
 
 pub mod audio;
 pub mod error;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod nokhwa_webcam;
 pub mod tray;
 pub mod video;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
 
 pub use audio::{
     AudioCaptureConfig, AudioCaptureSource, AudioDeviceInfo, AudioDeviceKind, AudioFormat,
@@ -22,7 +26,8 @@ pub use tray::{
 };
 pub use video::{
     CaptureState, CaptureStats, LatestFrameMailbox, PixelFormat, ScreenCaptureConfig,
-    VideoCaptureSource, VideoDeviceInfo, VideoFrame, WebcamCaptureConfig,
+    ScreenCaptureTargetInfo, ScreenCaptureTargetKind, VideoCaptureSource, VideoDeviceInfo,
+    VideoFrame, WebcamCaptureConfig,
 };
 
 /// Enumerates locally attached camera devices.
@@ -31,7 +36,27 @@ pub fn list_webcams() -> Result<Vec<VideoDeviceInfo>> {
     {
         linux::list_webcams()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_webcams()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))
+    }
+}
+
+/// Enumerates available monitors and application windows for screen capture.
+pub fn list_screen_capture_targets() -> Result<Vec<ScreenCaptureTargetInfo>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_screen_capture_targets()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_screen_capture_targets()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))
     }
@@ -43,7 +68,11 @@ pub fn list_audio_sources() -> Result<Vec<AudioDeviceInfo>> {
     {
         linux::list_audio_sources()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_audio_sources()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))
     }
@@ -55,7 +84,11 @@ pub fn create_audio_capture(config: AudioCaptureConfig) -> Result<Box<dyn AudioC
     {
         linux::create_audio_capture(config)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_audio_capture(config)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = config;
         Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))
@@ -68,7 +101,11 @@ pub fn create_screen_capture(config: ScreenCaptureConfig) -> Result<Box<dyn Vide
     {
         linux::create_screen_capture(config)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_screen_capture(config)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = config;
         Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))
@@ -81,7 +118,11 @@ pub fn create_webcam_capture(config: WebcamCaptureConfig) -> Result<Box<dyn Vide
     {
         linux::create_webcam_capture(config)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_webcam_capture(config)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = config;
         Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))
@@ -97,7 +138,11 @@ pub fn spawn_system_tray(
     {
         linux::create_system_tray(icon, wakeup)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::create_system_tray(icon, wakeup)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (icon, wakeup);
         Err(PlatformError::UnsupportedPlatform(std::env::consts::OS))

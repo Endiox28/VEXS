@@ -77,6 +77,30 @@ pub enum CaptureState {
     Error(String),
 }
 
+/// Classification of a capturable desktop display or application window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenCaptureTargetKind {
+    /// Physical monitor / display output.
+    Monitor,
+    /// Top-level desktop application window.
+    Window,
+}
+
+/// Metadata describing an available monitor or window target for screen capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenCaptureTargetInfo {
+    /// Target identifier passed via [`ScreenCaptureConfig::restore_token`].
+    pub id: String,
+    /// Human-readable display or window title.
+    pub name: String,
+    /// Whether this target represents a monitor or an application window.
+    pub kind: ScreenCaptureTargetKind,
+    /// Reported target width in pixels (`0` if unknown before stream start).
+    pub width: u32,
+    /// Reported target height in pixels (`0` if unknown before stream start).
+    pub height: u32,
+}
+
 /// Metadata describing an available physical camera / capture device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoDeviceInfo {

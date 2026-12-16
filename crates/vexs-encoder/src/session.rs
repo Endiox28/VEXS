@@ -163,7 +163,10 @@ impl OutputVideoSink {
     #[must_use]
     pub const fn preferred_format(&self) -> EncodedVideoFormat {
         match self.active_encoder {
-            ActiveVideoEncoder::Nvenc | ActiveVideoEncoder::Vaapi => EncodedVideoFormat::Nv12,
+            ActiveVideoEncoder::Nvenc
+            | ActiveVideoEncoder::HevcNvenc
+            | ActiveVideoEncoder::MediaFoundation
+            | ActiveVideoEncoder::Vaapi => EncodedVideoFormat::Nv12,
             ActiveVideoEncoder::SoftwareX264 => EncodedVideoFormat::Yuv420p,
         }
     }
@@ -809,13 +812,14 @@ fn open_shared_encoders(
                 opts.set("preset", "veryfast");
                 opts.set("tune", "zerolatency");
             }
-            ActiveVideoEncoder::Nvenc => {
+            ActiveVideoEncoder::Nvenc | ActiveVideoEncoder::HevcNvenc => {
                 opts.set("preset", "p4");
                 opts.set("tune", "ll");
             }
             ActiveVideoEncoder::Vaapi => {
                 opts.set("rc_mode", "CBR");
             }
+            ActiveVideoEncoder::MediaFoundation => {}
         }
 
         let opened_video = match video_enc.open_as_with(codec, opts) {

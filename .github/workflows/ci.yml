@@ -56,3 +56,49 @@ jobs:
 
       - name: Build VEXS studio binary
         run: cargo build -p vexs-ui --bin vexs
+
+  build-windows:
+    name: Clippy, Test & Build (Windows 11 / MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM (libclang for ffmpeg-sys-next bindgen)
+        shell: pwsh
+        run: |
+          choco install -y llvm --no-progress
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: Download pre-built FFmpeg shared libraries (win64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\ffmpeg.zip"
+          Expand-Archive -Path "$env:TEMP\ffmpeg.zip" -DestinationPath "C:\ffmpeg_tmp" -Force
+          $inner = Get-ChildItem -Path "C:\ffmpeg_tmp" | Select-Object -First 1 -ExpandProperty FullName
+          Move-Item -Path $inner -Destination "C:\ffmpeg" -Force
+          Remove-Item -Force "$env:TEMP\ffmpeg.zip"
+          Remove-Item -Recurse -Force "C:\ffmpeg_tmp"
+          echo "FFMPEG_DIR=C:\ffmpeg" >> $env:GITHUB_ENV
+          echo "C:\ffmpeg\bin" >> $env:GITHUB_PATH
+
+      - name: Lint with Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Package portable Windows release (VEXS-win64)
+        shell: pwsh
+        run: ./packaging/windows/package-windows.ps1

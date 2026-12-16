@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "OS abstraction layer for video and audio capture (Linux Wayland/X11 Portal+PipeWire and V4L2 webcam) for VEXS."
+description = "OS abstraction layer for video and audio capture (Linux PipeWire/Portal/V4L2 and Windows WGC/MSMF/WASAPI) for VEXS."
 
 [lints]
 workspace = true
@@ -19,7 +19,13 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
 gtk.workspace = true
-nokhwa.workspace = true
+nokhwa = { workspace = true, features = ["input-v4l"] }
 pipewire.workspace = true
 pollster.workspace = true
 tray-icon.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal.workspace = true
+nokhwa = { workspace = true, features = ["input-msmf"] }
+tray-icon.workspace = true
+windows-capture.workspace = true

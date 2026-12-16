@@ -12,23 +12,23 @@ VEXS is structured as a modular **Cargo Workspace** engineered around two founda
 | Crate | Responsibility | Key Dependencies |
 | :--- | :--- | :--- |
 | **`vexs-core`** | Pure OS-agnostic domain model: `StudioProject`, `Scene`, `SceneItem`, `Transform2D`, `VideoFilter`, `TransitionConfig` (`TransitionEasing` + shader params), `MacroSequence`, `AudioConfig`, `CommandHistory` (50-state Undo/Redo), cycle detection for nested scenes, chapter markers, and TOML serialization (`~/.config/vexs/session.toml`). | `serde`, `toml`, `thiserror`, `uuid`, `dirs` |
-| **`vexs-platform`** | **Exclusive home for all OS-specific code.** Implements `LinuxScreenCapture` (XDG Desktop Portal via `ashpd` + `pipewire`), `LinuxWebcamCapture` (`nokhwa` V4L2 MJPEG/YUYV), `LinuxAudioCapture` (PipeWire PCM `f32` streams), and `LinuxSystemTray` (`tray-icon` + GTK loop) behind platform-agnostic Rust traits. | `ashpd`, `pipewire`, `nokhwa`, `tray-icon`, `gtk`, `ringbuf`, `thiserror` |
+| **`vexs-platform`** | **Exclusive home for all OS-specific code.**<br/>• **Linux (`cfg(target_os = "linux")`):** `LinuxScreenCapture` (XDG Desktop Portal `ashpd` + `pipewire`), `NokhwaWebcamCapture` (`input-v4l`), `LinuxAudioCapture` (PipeWire PCM `f32`), `LinuxSystemTray` (`tray-icon` + GTK).<br/>• **Windows (`cfg(target_os = "windows")`):** `WindowsScreenCapture` (**Windows Graphics Capture** via `windows-capture`), `NokhwaWebcamCapture` (`input-msmf`), `WindowsAudioCapture` (WASAPI input + loopback via `cpal`), `WindowsSystemTray` (`tray-icon` on Win32 loop). | `ashpd`, `pipewire`, `gtk` (Linux) / `windows-capture`, `cpal` (Windows) / `nokhwa`, `tray-icon`, `ringbuf`, `thiserror` |
 | **`vexs-compositor`** | Real-time `wgpu` rendering engine & WGSL shaders (`shader.wgsl`, `transition.wgsl`, `custom_filter.wgsl`, `yuv.wgsl`). Composites images, solid colors, frames, dynamic text, live video feeds, nested scenes, ping-pong custom/built-in **Source & Scene filter chains**, `Cut`/`Fade`/`Slide`/`Wipe`/`ZoomRotate`/`LumaMatte` + hot-reloadable `.wgsl` transitions validated via `wgpu::ErrorScope`, and **Multiview** thumbnails; runs GPU compute `RGBA8 → NV12 / YUV420P` packing and a rotating multi-slot `MAP_READ` ring-buffer. | `wgpu`, `bytemuck`, `ab_glyph`, `image`, `pollster`, `thiserror` |
 | **`vexs-audio`** | Lock-free 48 kHz stereo real-time mixing thread reading each track's `ringbuf` producer without heap allocations or mutex locks. Runs per-track DSP: Gain (dB), Mute, `nnnoiseless` (RNNoise), Noise Gate, Compressor, Sidechain Ducking, Soft Limiter, and atomic Peak/RMS telemetry (`AtomicU32`). | `ringbuf`, `nnnoiseless`, `thiserror` |
-| **`vexs-encoder`** | Synchronized FFmpeg pipeline (`ffmpeg-next`). Probes `h264_nvenc` / `h264_vaapi` with clean fallback to `libx264` + AAC, drives concurrent local file recording (`.mkv`/`.mp4` with chapter markers), keyframe-pruned RAM Replay Buffer, RTMP/RTMPS/SRT streaming from a single encode pass, and lossless container trimming (`trim_media_lossless`). | `ffmpeg-next`, `ringbuf`, `thiserror` |
+| **`vexs-encoder`** | Synchronized FFmpeg pipeline (`ffmpeg-next`). Probes `h264_nvenc` / `hevc_nvenc` / `h264_mf` (Windows Media Foundation) / `h264_vaapi` (Linux) with clean fallback to `libx264` + AAC, drives concurrent local file recording (`.mkv`/`.mp4` with chapter markers), keyframe-pruned RAM Replay Buffer, RTMP/RTMPS/SRT streaming from a single encode pass, and lossless container trimming (`trim_media_lossless`). | `ffmpeg-next`, `ringbuf`, `thiserror` |
 | **`vexs-ui`** | Final `eframe`/`egui` (`wgpu`) native binary (`vexs`) wiring user panels, a dedicated high-precision `"vexs-render-clock"` thread decoupled from UI/window events, real-time frame-budget telemetry, canvas manipulation, Simple/Advanced modes, Multiview grid, hotkeys (`global-hotkey`), embedded logo decoding, and local WebSocket control server (`127.0.0.1:4455`). | `eframe`, `egui`, `egui-wgpu`, `tokio-tungstenite`, `global-hotkey`, `anyhow` |
 
 ---
 
 ## Platform Isolation Rule
 
-Only `vexs-platform` may depend on OS-specific crates (`ashpd`, `pipewire`, `nokhwa`, `gtk`). Every higher-level crate interacts strictly through generic abstractions:
+Only `vexs-platform` may depend on OS-specific crates (`ashpd`, `pipewire`, `gtk` on Linux; `windows-capture`, `cpal` on Windows; `nokhwa` / `tray-icon` gated per OS target). Every higher-level crate interacts strictly through generic abstractions:
 
-- **`VideoCaptureSource`**: Exposes lifecycle/state and publishes decoded or captured frames via a lock-free `LatestFrameMailbox`, preventing UI or compositor stalls.
-- **`AudioCaptureSource`**: Connects hardware/application audio streams to a `ringbuf` SPSC producer pushing `48 kHz` stereo interleaved `f32` PCM samples.
+- **`VideoCaptureSource`**: Exposes lifecycle/state and publishes decoded or captured frames via a lock-free `LatestFrameMailbox`, preventing UI or compositor stalls (`list_screen_capture_targets()` & `list_webcams()` provide OS-independent enumeration).
+- **`AudioCaptureSource`**: Connects hardware/application/loopback audio streams to a `ringbuf` SPSC producer pushing `48 kHz` stereo interleaved `f32` PCM samples.
 - **`SystemTrayHandle`**: Abstracts desktop tray menu events (`ToggleVisibility`, `SaveReplay`, `Quit`).
 
-Supporting macOS or Windows in the future requires adding backend modules inside `vexs-platform` without modifying `vexs-core`, `vexs-compositor`, `vexs-audio`, or `vexs-encoder`.
+Supporting macOS in the future requires adding backend modules inside `vexs-platform` without modifying `vexs-core`, `vexs-compositor`, `vexs-audio`, or `vexs-encoder`.
 
 ---
 

@@ -28,7 +28,7 @@ pub struct TrayIconData {
 pub type TrayWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Running OS tray icon handle polled by the UI event loop.
-pub trait SystemTrayHandle: Send {
+pub trait SystemTrayHandle {
     /// Returns the next queued tray menu action, if any.
     fn poll_action(&mut self) -> Option<TrayAction>;
 

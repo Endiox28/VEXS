@@ -11,7 +11,7 @@ pub mod trim;
 
 pub use error::{EncoderError, Result};
 pub use media::MediaFilePlayer;
-pub use probe::{ActiveVideoEncoder, EncoderCapabilities, probe_encoders};
+pub use probe::{ActiveVideoEncoder, EncoderCapabilities, candidate_order, probe_encoders};
 pub use recorder::{
     EncodedVideoFormat, EncodedVideoInput, RecordingHandle, RecordingJobConfig, RecordingStats,
 };

@@ -546,15 +546,19 @@ impl RecordingContainer {
     }
 }
 
-/// Preferred H.264 encoder backend.
+/// Preferred video encoder backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoderPreference {
     /// Automatic selection (hardware GPU encoder first, then `libx264`).
     #[default]
     Auto,
-    /// NVIDIA NVENC (`h264_nvenc`).
+    /// NVIDIA NVENC H.264 (`h264_nvenc`).
     Nvenc,
+    /// NVIDIA NVENC HEVC (`hevc_nvenc`).
+    HevcNvenc,
+    /// Windows Media Foundation hardware H.264 (`h264_mf`).
+    MediaFoundation,
     /// Linux VA-API (`h264_vaapi`).
     Vaapi,
     /// Software x264 (`libx264`).
@@ -581,10 +585,10 @@ pub struct RecordingConfig {
 
 impl Default for RecordingConfig {
     fn default() -> Self {
-        let output_dir = std::env::var_os("HOME").map(PathBuf::from).map_or_else(
-            || PathBuf::from("."),
-            |home| home.join("Videos").join("VEXS"),
-        );
+        let output_dir = dirs::video_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("VEXS");
         Self {
             output_dir,
             container: RecordingContainer::Mkv,

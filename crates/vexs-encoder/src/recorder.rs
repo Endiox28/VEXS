@@ -452,6 +452,8 @@ fn open_pipeline(
 
         let single_pref = match candidate {
             ActiveVideoEncoder::Nvenc => VideoEncoderPreference::Nvenc,
+            ActiveVideoEncoder::HevcNvenc => VideoEncoderPreference::HevcNvenc,
+            ActiveVideoEncoder::MediaFoundation => VideoEncoderPreference::MediaFoundation,
             ActiveVideoEncoder::Vaapi => VideoEncoderPreference::Vaapi,
             ActiveVideoEncoder::SoftwareX264 => VideoEncoderPreference::SoftwareX264,
         };
@@ -487,13 +489,14 @@ fn open_pipeline(
                 opts.set("preset", "veryfast");
                 opts.set("tune", "zerolatency");
             }
-            ActiveVideoEncoder::Nvenc => {
+            ActiveVideoEncoder::Nvenc | ActiveVideoEncoder::HevcNvenc => {
                 opts.set("preset", "p4");
                 opts.set("tune", "ll");
             }
             ActiveVideoEncoder::Vaapi => {
                 opts.set("rc_mode", "CBR");
             }
+            ActiveVideoEncoder::MediaFoundation => {}
         }
 
         let video_encoder = match video_enc.open_as_with(codec, opts) {

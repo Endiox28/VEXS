@@ -2220,10 +2220,14 @@ pub fn show_settings_modal(
                                     });
                                 ui.end_row();
 
-                                ui.label("Encodeur H.264");
+                                ui.label("Encodeur GPU / Vidéo");
                                 let enc_lbl = match project.recording.encoder_preference {
                                     VideoEncoderPreference::Auto => "Auto (GPU puis x264)",
-                                    VideoEncoderPreference::Nvenc => "NVIDIA NVENC",
+                                    VideoEncoderPreference::Nvenc => "NVIDIA NVENC (H.264)",
+                                    VideoEncoderPreference::HevcNvenc => "NVIDIA NVENC (HEVC)",
+                                    VideoEncoderPreference::MediaFoundation => {
+                                        "Windows Media Foundation (h264_mf)"
+                                    }
                                     VideoEncoderPreference::Vaapi => "Linux VA-API",
                                     VideoEncoderPreference::SoftwareX264 => "Logiciel libx264",
                                 };
@@ -2238,7 +2242,17 @@ pub fn show_settings_modal(
                                         ui.selectable_value(
                                             &mut project.recording.encoder_preference,
                                             VideoEncoderPreference::Nvenc,
-                                            "NVIDIA NVENC",
+                                            "NVIDIA NVENC (H.264)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.recording.encoder_preference,
+                                            VideoEncoderPreference::HevcNvenc,
+                                            "NVIDIA NVENC (HEVC)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut project.recording.encoder_preference,
+                                            VideoEncoderPreference::MediaFoundation,
+                                            "Windows Media Foundation (h264_mf)",
                                         );
                                         ui.selectable_value(
                                             &mut project.recording.encoder_preference,

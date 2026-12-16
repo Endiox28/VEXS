@@ -5,9 +5,10 @@ use std::time::Duration;
 use ringbuf::traits::Producer;
 use vexs_core::{SourceId, StreamProtocol, VideoEncoderPreference};
 use vexs_encoder::{
-    BufferedPacket, EncodedVideoFormat, EncodedVideoInput, OutputSession, OutputSessionConfig,
-    RecordingHandle, RecordingJobConfig, ReplayPacketBuffer, Result, build_stream_target,
-    probe_encoders, probe_media_duration_secs, redacted_server_label, trim_media_lossless,
+    ActiveVideoEncoder, BufferedPacket, EncodedVideoFormat, EncodedVideoInput, OutputSession,
+    OutputSessionConfig, RecordingHandle, RecordingJobConfig, ReplayPacketBuffer, Result,
+    build_stream_target, candidate_order, probe_encoders, probe_media_duration_secs,
+    redacted_server_label, trim_media_lossless,
 };
 use vexs_platform::create_audio_ring_buffer;
 
@@ -15,7 +16,14 @@ use vexs_platform::create_audio_ring_buffer;
 fn probe_detects_aac_and_h264_encoders() -> Result<()> {
     let caps = probe_encoders()?;
     assert!(caps.has_aac);
-    assert!(caps.has_x264 || caps.has_nvenc || caps.has_vaapi);
+    assert!(
+        caps.has_x264 || caps.has_nvenc || caps.has_hevc_nvenc || caps.has_mf || caps.has_vaapi
+    );
+    assert_eq!(ActiveVideoEncoder::HevcNvenc.ffmpeg_name(), "hevc_nvenc");
+    assert_eq!(ActiveVideoEncoder::MediaFoundation.ffmpeg_name(), "h264_mf");
+    assert!(
+        candidate_order(VideoEncoderPreference::Auto).contains(&ActiveVideoEncoder::SoftwareX264)
+    );
     Ok(())
 }
 
