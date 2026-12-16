@@ -319,13 +319,10 @@ fn build_settings<T: TryInto<GraphicsCaptureItemType>>(
     )
 }
 
-fn drive_free_threaded<T>(
+fn drive_free_threaded(
     control: CaptureControl<WgcCaptureHandler, PlatformError>,
     stop_requested: &Arc<AtomicBool>,
-) -> Result<()>
-where
-    T: TryInto<GraphicsCaptureItemType>,
-{
+) -> Result<()> {
     while !stop_requested.load(Ordering::Acquire) && !control.is_finished() {
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -368,7 +365,7 @@ fn run_wgc_worker(
                 flags,
             ))
             .map_err(|err| PlatformError::Portal(format!("WGC start error: {err}")))?;
-            return drive_free_threaded::<Monitor>(control, &stop_requested);
+            return drive_free_threaded(control, &stop_requested);
         }
 
         if let Some(title) = target_spec.strip_prefix("window:") {
@@ -384,7 +381,7 @@ fn run_wgc_worker(
                 flags,
             ))
             .map_err(|err| PlatformError::Portal(format!("WGC window start error: {err}")))?;
-            return drive_free_threaded::<Window>(control, &stop_requested);
+            return drive_free_threaded(control, &stop_requested);
         }
     }
 
@@ -413,7 +410,7 @@ fn run_wgc_worker(
                 flags,
             ))
             .map_err(|e| PlatformError::Portal(format!("WGC primary monitor error: {e}")))?;
-            drive_free_threaded::<Monitor>(control, &stop_requested)
+            drive_free_threaded(control, &stop_requested)
         }
     }
 }
