@@ -252,7 +252,7 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             return Ok(());
         }
 
-        let mut frame_buffer = frame
+        let frame_buffer = frame
             .buffer()
             .map_err(|err| PlatformError::Portal(format!("WGC frame buffer error: {err}")))?;
         let byte_len = (width as usize)

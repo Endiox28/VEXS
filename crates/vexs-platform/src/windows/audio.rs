@@ -13,6 +13,7 @@ use tracing::{info, warn};
 use crate::audio::{
     AudioCaptureConfig, AudioCaptureSource, AudioDeviceInfo, AudioDeviceKind, AudioFormat,
     AudioRingConsumer, AudioRingProducer, AudioSourceTarget, create_audio_ring_buffer,
+    drain_ring_samples,
 };
 use crate::error::{PlatformError, Result};
 
@@ -68,8 +69,9 @@ pub fn enumerate_audio_sources() -> Result<Vec<AudioDeviceInfo>> {
 /// Real-time WASAPI audio capture source pushing 48 kHz stereo `f32` PCM samples lock-free.
 pub struct WindowsAudioCapture {
     config: AudioCaptureConfig,
+    label: String,
     producer: Option<AudioRingProducer>,
-    consumer: Option<AudioRingConsumer>,
+    consumer: AudioRingConsumer,
     active: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -80,11 +82,22 @@ impl WindowsAudioCapture {
     /// Creates a new unstarted Windows WASAPI capture source with an internal `ringbuf`.
     #[must_use]
     pub fn new(config: AudioCaptureConfig) -> Self {
+        let label = match &config.target {
+            AudioSourceTarget::DefaultInput => "WASAPI Default Mic".to_owned(),
+            AudioSourceTarget::DefaultOutputMonitor => "WASAPI Desktop Loopback".to_owned(),
+            AudioSourceTarget::Node { target_object, .. } => {
+                format!("WASAPI Device ({target_object})")
+            }
+            AudioSourceTarget::Application { target_app } => {
+                format!("WASAPI App ({target_app})")
+            }
+        };
         let (producer, consumer) = create_audio_ring_buffer(config.ring_capacity_samples);
         Self {
             config,
+            label,
             producer: Some(producer),
-            consumer: Some(consumer),
+            consumer,
             active: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
@@ -101,10 +114,12 @@ impl AudioCaptureSource for WindowsAudioCapture {
     fn start(&mut self) -> Result<()> {
         self.stop();
 
-        let Some(producer) = self.producer.take() else {
-            return Err(PlatformError::PipeWire(
-                "WASAPI audio source already started or producer missing".to_owned(),
-            ));
+        let producer = if let Some(prod) = self.producer.take() {
+            prod
+        } else {
+            let (prod, cons) = create_audio_ring_buffer(self.config.ring_capacity_samples);
+            self.consumer = cons;
+            prod
         };
 
         self.stop_requested.store(false, Ordering::SeqCst);
@@ -162,12 +177,16 @@ impl AudioCaptureSource for WindowsAudioCapture {
         self.active.load(Ordering::Acquire)
     }
 
-    fn take_consumer(&mut self) -> Option<AudioRingConsumer> {
-        self.consumer.take()
+    fn error_message(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
-    fn last_error(&self) -> Option<String> {
-        self.last_error.lock().ok().and_then(|g| g.clone())
+    fn pop_samples(&mut self, out: &mut [f32]) -> usize {
+        drain_ring_samples(&mut self.consumer, out)
+    }
+
+    fn label(&self) -> &str {
+        &self.label
     }
 }
 
@@ -346,7 +365,7 @@ fn build_typed_stream<T, E>(
     err_fn: E,
 ) -> Result<cpal::Stream>
 where
-    T: cpal::SizedSample,
+    T: cpal::SizedSample + 'static,
     E: FnMut(cpal::StreamError) + Send + 'static,
 {
     device
